@@ -14,7 +14,7 @@ Typical use is roughly 30–70 MB per monitor, depending on the video's resoluti
 
 ## Installing
 
-**The easy way: the installer.** Double-click `LiteWall-<version>-setup.exe` and follow it through. It installs LiteWall for your Windows account only, so there's no admin prompt. It goes into `%LOCALAPPDATA%\Programs\LiteWall`, adds **LiteWall** to the Start menu, and can start it when it finishes. After that, tick **Start with Windows** in the tray menu.
+**The easy way: the installer.** Double-click `LiteWall-<version>-setup.exe` and follow it through. It installs LiteWall for your Windows account only, so there's no admin prompt. It suggests `%LOCALAPPDATA%\Programs\LiteWall`, but you can pick any folder; updates always go into the folder LiteWall is running from. It adds **LiteWall** to the Start menu and can start it when it finishes. After that, tick **Start with Windows** in the tray menu.
 
 - Windows may show a blue "Windows protected your PC" box the first time, because the installer isn't code-signed. Click **More info → Run anyway**.
 - **Uninstall** from Settings → Apps → Installed apps → LiteWall. Your settings and notes in `%APPDATA%\LiteWall` are kept.

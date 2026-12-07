@@ -35,9 +35,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("LiteWall")]
 [assembly: System.Reflection.AssemblyProduct("LiteWall")]
-[assembly: System.Reflection.AssemblyVersion("1.5.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.5.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.5.1")]
 
 namespace LiteWall
 {
@@ -68,7 +68,7 @@ namespace LiteWall
                 }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                LiteLog.Write("LiteWall " + Updater.VersionText + " starting (" + (IntPtr.Size * 8) + "-bit, " + Environment.OSVersion.VersionString + ", .NET " + Environment.Version + ")");
+                LiteLog.Write("LiteWall " + Updater.VersionText + " starting from " + Application.ExecutablePath + " (" + (IntPtr.Size * 8) + "-bit, .NET " + Environment.Version + ")");
                 Application.Run(new TrayApp(args));
                 LiteLog.Write("LiteWall closed normally.");
             }
@@ -1911,12 +1911,6 @@ namespace LiteWall
             get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LiteWall", "updates"); }
         }
 
-        // Where the MSI installs LiteWall (per-user, no admin needed).
-        public static string InstalledExe
-        {
-            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "LiteWall", "LiteWall.exe"); }
-        }
-
         public void Start()
         {
             CleanOld();
@@ -2023,11 +2017,12 @@ namespace LiteWall
             if (pendingInstaller == null || !File.Exists(pendingInstaller)) return;
             try
             {
-                // Run the setup .exe silently, wait for it, then start the (new) LiteWall again.
-                string args = "/c start \"\" /wait \"" + pendingInstaller + "\" /S"
-                            + " & start \"\" \"" + InstalledExe + "\"";
-                var psi = new ProcessStartInfo("cmd.exe", args) { UseShellExecute = false, CreateNoWindow = true };
-                LiteLog.Write("Installing update " + pendingVersion + ".");
+                // Update the copy that's running, wherever it lives. /D= must come last and unquoted.
+                // The installer starts LiteWall again from that folder when it's done.
+                string dir = Path.GetDirectoryName(Application.ExecutablePath);
+                LiteLog.Write("Installing update " + pendingVersion + " into " + dir);
+                app.SaveEverything();   // notes saved (and locked ones encrypted) before anything is replaced
+                var psi = new ProcessStartInfo(pendingInstaller, "/S /D=" + dir) { UseShellExecute = false };
                 Process.Start(psi);
                 app.ExitApp();
             }
@@ -2424,6 +2419,13 @@ namespace LiteWall
             }
             library.WindowState = FormWindowState.Normal;
             library.Activate();
+        }
+
+        // Writes notes and settings to disk right now.
+        public void SaveEverything()
+        {
+            try { if (Widgets != null) Widgets.FlushAll(); } catch { }
+            try { S.Save(); } catch { }
         }
 
         public void ExitApp()

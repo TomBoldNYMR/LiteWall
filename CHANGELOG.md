@@ -2,6 +2,11 @@
 
 Each release's notes on GitHub come from its section here.
 
+## 1.5.1
+
+- **Fixed: "Windows cannot find ...LiteWall.exe" after an update** when LiteWall is installed somewhere other than the default folder. Updates now install into the folder LiteWall is running from, and the installer restarts it from there.
+- Notes (including unlocked locked notes) are saved before an update starts.
+
 ## 1.5.0
 
 - **Locked notes.** The padlock in the notes panel locks the current note with a password (AES-256). A locked note shows only a password box until you unlock it, and it locks itself again when you flip notes, when the panel fades, or when you lock your PC. Right-click the padlock to change or remove the password. If you forget the password, the note can't be recovered.

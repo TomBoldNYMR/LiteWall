@@ -47,9 +47,11 @@ VIAddVersionKey "LegalCopyright" "LiteWall"
 
 Section "LiteWall"
   SetOutPath "$INSTDIR"
-  ; Close a running copy so its file isn't locked (ignored if none is running).
+  ; Give a running LiteWall a moment to close by itself (the updater closes it), then make sure
+  ; it's gone so its file isn't locked. Ignored if it isn't running.
+  Sleep 1500
   nsExec::Exec 'taskkill /im LiteWall.exe /f'
-  Sleep 800
+  Sleep 500
 
   File "LiteWall.exe"
   File "LiteWall.ico"
@@ -71,6 +73,10 @@ Section "LiteWall"
   WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
+
+  ; After a silent update, start LiteWall again from wherever it was installed.
+  IfSilent 0 +2
+    Exec '"$INSTDIR\LiteWall.exe"'
 SectionEnd
 
 Section "Uninstall"
