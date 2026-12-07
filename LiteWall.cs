@@ -35,9 +35,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("LiteWall")]
 [assembly: System.Reflection.AssemblyProduct("LiteWall")]
-[assembly: System.Reflection.AssemblyVersion("1.5.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.2.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.5.2")]
+[assembly: System.Reflection.AssemblyVersion("1.5.3.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.3.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.5.3")]
 
 namespace LiteWall
 {
@@ -104,6 +104,8 @@ namespace LiteWall
         public int NotePage = 0;               // id of the note page last shown
         public bool AutoUpdate = true;
         public string UpdateRepo = "";         // "owner/LiteWall"; empty = the repository this build came from
+        public string UpdateAttempt = "";      // version we last tried to install (checked on the next start)
+        public string UpdateFailed = "";       // "version|yyyy-MM-ddTHH:mm:ss": don't retry that one automatically for a day
 
         public static string Dir
         {
@@ -170,6 +172,8 @@ namespace LiteWall
                         case "autoupdate": s.AutoUpdate = v == "1"; break;
                         case "notepage": int.TryParse(v, out s.NotePage); break;
                         case "updaterepo": s.UpdateRepo = v; break;
+                        case "updateattempt": s.UpdateAttempt = v; break;
+                        case "updatefailed": s.UpdateFailed = v; break;
                     }
                 }
             }
@@ -207,6 +211,8 @@ namespace LiteWall
                 sb.AppendLine("AutoUpdate=" + (AutoUpdate ? "1" : "0"));
                 sb.AppendLine("# UpdateRepo: leave empty to use the GitHub repository this version was built from.");
                 sb.AppendLine("UpdateRepo=" + UpdateRepo);
+                sb.AppendLine("UpdateAttempt=" + UpdateAttempt);
+                sb.AppendLine("UpdateFailed=" + UpdateFailed);
                 foreach (var kv in Layout) sb.AppendLine("Layout:" + kv.Key + "=" + kv.Value);
                 sb.AppendLine("Library=" + string.Join("|", Library));
                 foreach (var kv in Video) sb.AppendLine("Video:" + kv.Key + "=" + kv.Value);
@@ -2032,7 +2038,65 @@ namespace LiteWall
         public void Start()
         {
             CleanOld();
+            ReportLastAttempt();
             timer.Start();
+        }
+
+        // After an update, the new copy confirms it worked (or notices that it didn't).
+        void ReportLastAttempt()
+        {
+            string tried = (app.S.UpdateAttempt ?? "").Trim();
+            if (tried.Length == 0) return;
+            app.S.UpdateAttempt = "";
+            Version v;
+            if (!Version.TryParse(tried, out v)) { app.S.Save(); return; }
+            if (Norm(Current) >= Norm(v))
+            {
+                LiteLog.Write("Updated to " + VersionText + ".");
+                app.S.UpdateFailed = "";
+                app.S.Save();
+                string repo = Repo;
+                app.Notify("LiteWall updated to " + VersionText, "Click to see what's new.",
+                    repo == null ? (Action)null : delegate { OpenPage("https://github.com/" + repo + "/releases/tag/v" + VersionText); });
+            }
+            else
+            {
+                LiteLog.Write("Update to " + tried + " didn't install; still on " + VersionText + ".");
+                app.S.UpdateFailed = tried + "|" + DateTime.Now.ToString("s");
+                app.S.Save();
+                string repo = Repo;
+                app.Notify("LiteWall couldn't update itself", "Version " + tried + " didn't install. Click to download it and install it yourself.",
+                    repo == null ? (Action)null : delegate { OpenPage("https://github.com/" + repo + "/releases/latest"); });
+            }
+        }
+
+        // True if the same version failed to install less than a day ago (so don't keep retrying it).
+        bool RecentlyFailed(Version v)
+        {
+            var parts = (app.S.UpdateFailed ?? "").Split('|');
+            Version failed; DateTime when;
+            return parts.Length == 2 && Version.TryParse(parts[0], out failed) && Norm(failed) == Norm(v)
+                && DateTime.TryParse(parts[1], out when) && (DateTime.Now - when).TotalHours < 24;
+        }
+
+        static void OpenPage(string url) { try { Process.Start(url); } catch { } }
+
+        // Can this process write into the folder? (Program Files can't be written without admin rights.)
+        static bool CanWrite(string dir)
+        {
+            try
+            {
+                string probe = Path.Combine(dir, ".litewall-write-test");
+                File.WriteAllText(probe, "x");
+                File.Delete(probe);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        static string PersonalProgramsDir
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "LiteWall"); }
         }
 
         public void Stop() { timer.Stop(); }
@@ -2040,7 +2104,8 @@ namespace LiteWall
         void Tick()
         {
             // Install a downloaded update once you've been away for 2 minutes (and no game/video is fullscreen).
-            if (pendingInstaller != null && app.S.AutoUpdate && Native.IdleSeconds() >= 120 && !app.ForegroundIsFullscreen())
+            if (pendingInstaller != null && app.S.AutoUpdate && !RecentlyFailed(pendingVersion)
+                && Native.IdleSeconds() >= 120 && !app.ForegroundIsFullscreen())
             {
                 Install();
                 return;
@@ -2138,7 +2203,14 @@ namespace LiteWall
                 // Update the copy that's running, wherever it lives. /D= must come last and unquoted.
                 // The installer starts LiteWall again from that folder when it's done.
                 string dir = Path.GetDirectoryName(Application.ExecutablePath);
+                if (!CanWrite(dir))
+                {
+                    // e.g. C:\Program Files: an update without admin rights can't change it, so move to the personal folder.
+                    LiteLog.Write("Can't write to " + dir + "; installing into " + PersonalProgramsDir + " instead.");
+                    dir = PersonalProgramsDir;
+                }
                 LiteLog.Write("Installing update " + pendingVersion + " into " + dir);
+                app.S.UpdateAttempt = pendingVersion.ToString();
                 app.SaveEverything();   // notes saved (and locked ones encrypted) before anything is replaced
                 var psi = new ProcessStartInfo(pendingInstaller, "/S /D=" + dir) { UseShellExecute = false };
                 Process.Start(psi);

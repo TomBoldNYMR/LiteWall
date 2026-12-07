@@ -2,6 +2,13 @@
 
 Each release's notes on GitHub come from its section here.
 
+## 1.5.3
+
+- **Updates work even if LiteWall was installed in a protected folder** such as C:\Program Files. Those folders need administrator rights to change, so a silent update can't replace LiteWall there. LiteWall now moves itself to your personal programs folder (`%LOCALAPPDATA%\Programs\LiteWall`) instead.
+- The installer won't let you pick a folder it couldn't update later.
+- If an update ever fails, LiteWall tells you and offers the download, instead of trying again every few minutes.
+- After an update you get a notification; click it to see what's new.
+
 ## 1.5.2
 
 - **The notes and checklist panels no longer overlap.** Dragging one into the other stops it at a small, even gap, and you can keep sliding it along the edge. Resizing stops at the other panel too.

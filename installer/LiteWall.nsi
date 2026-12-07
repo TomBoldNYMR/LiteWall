@@ -38,6 +38,7 @@ VIAddVersionKey "LegalCopyright" "LiteWall"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\LiteWall.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Start LiteWall now"
 
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE CheckFolder
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -45,7 +46,32 @@ VIAddVersionKey "LegalCopyright" "LiteWall"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
+; Can this account write into $INSTDIR? Sets $0 to 1 if so, 0 if not.
+!macro TryWrite
+  StrCpy $0 0
+  ClearErrors
+  CreateDirectory "$INSTDIR"
+  FileOpen $1 "$INSTDIR\.litewall-write-test" w
+  IfErrors +4
+    FileClose $1
+    Delete "$INSTDIR\.litewall-write-test"
+    StrCpy $0 1
+!macroend
+
+Function CheckFolder
+  !insertmacro TryWrite
+  StrCmp $0 1 +3
+    MessageBox MB_ICONEXCLAMATION|MB_OK "LiteWall can't be installed in this folder without administrator rights, and it wouldn't be able to update itself there.$\r$\n$\r$\nPlease choose a folder in your own user area, such as the one suggested:$\r$\n$LOCALAPPDATA\Programs\LiteWall"
+    Abort
+FunctionEnd
+
 Section "LiteWall"
+  ; Silent update into a folder we can't write to (e.g. Program Files): use the personal folder instead.
+  IfSilent 0 folder_ok
+    !insertmacro TryWrite
+    StrCmp $0 1 folder_ok
+    StrCpy $INSTDIR "$LOCALAPPDATA\Programs\LiteWall"
+  folder_ok:
   SetOutPath "$INSTDIR"
   ; Give a running LiteWall a moment to close by itself (the updater closes it), then make sure
   ; it's gone so its file isn't locked. Ignored if it isn't running.
