@@ -1,14 +1,21 @@
-# Builds LiteWall and publishes a GitHub release whenever a version tag (like v1.3.1) is pushed.
-# The release carries the MSI installer and latest.json, which installed copies of LiteWall
-# check every few hours to update themselves.
+# Builds LiteWall and publishes a GitHub release.
+#
+# Two ways to run it:
+#   * Click "Run workflow" on the Actions tab (recommended) - it reads the version
+#     from LiteWall.cs, builds, and creates the matching release and tag.
+#   * Or push a version tag like v1.3.1 (if your account is allowed to push tags).
+#
+# Either way the release carries the setup .exe and latest.json, which installed
+# copies of LiteWall check every few hours to update themselves.
 name: Release
 
 on:
+  workflow_dispatch:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write   # needed to create the release
+  contents: write   # lets the workflow create the tag and release
 
 jobs:
   release:
@@ -16,18 +23,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build tools (C# compiler + MSI builder)
+      - name: Install build tools (C# compiler + installer builder)
         run: |
           sudo apt-get update
           sudo apt-get install -y mono-mcs libmono-system-windows-forms4.0-cil nsis
 
-      - name: Build LiteWall.exe and the MSI
+      - name: Build LiteWall.exe and the installer
         run: bash scripts/build-release.sh
+
+      - name: Work out the version and tag
+        id: v
+        run: echo "tag=v$(grep -oP 'AssemblyVersion\("\K[0-9]+\.[0-9]+\.[0-9]+' LiteWall.cs)" >> "$GITHUB_OUTPUT"
 
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/*-setup.exe dist/latest.json \
-            --title "LiteWall ${GITHUB_REF_NAME#v}" \
-            --notes-file <(awk -v v="## ${GITHUB_REF_NAME#v}" '$0==v{f=1;next} /^## /{f=0} f' CHANGELOG.md)
+          TAG="${{ steps.v.outputs.tag }}"
+          # Make re-running safe: replace an existing release and tag for this version.
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+          NOTES=$(awk -v v="## ${TAG#v}" '$0==v{f=1;next} /^## /{f=0} f' CHANGELOG.md)
+          gh release create "$TAG" dist/*-setup.exe dist/latest.json \
+            --title "LiteWall ${TAG#v}" \
+            --notes "$NOTES"
