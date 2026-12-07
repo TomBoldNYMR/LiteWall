@@ -2,6 +2,13 @@
 
 Each release's notes on GitHub come from its section here.
 
+## 1.4.0
+
+- **All your notes in one panel.** Instead of a separate panel per note, there's now one notes panel with ‹ and › arrows on its sides to flip between notes. The title shows which note you're on (for example NOTES 2 / 4).
+- **+** adds a new note and jumps to it; **×** deletes the note you're looking at (with a copy kept in `notes\deleted`).
+- Ctrl+Page Up / Ctrl+Page Down also flip between notes while you're typing.
+- The panel reopens on the note you last had open. Your existing notes all carry over as pages.
+
 ## 1.3.1
 
 - Releases are now compiled on Windows with the same Microsoft compiler that `build.bat` uses, to fix 1.3.0 closing a few seconds after it started.

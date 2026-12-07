@@ -35,9 +35,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("LiteWall")]
 [assembly: System.Reflection.AssemblyProduct("LiteWall")]
-[assembly: System.Reflection.AssemblyVersion("1.3.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.1.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.3.1")]
+[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.4.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.4.0")]
 
 namespace LiteWall
 {
@@ -101,6 +101,7 @@ namespace LiteWall
         // Where each panel sits: key "note:<id>" or "list", value "x,y,width,height".
         public Dictionary<string, string> Layout = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         // Updates
+        public int NotePage = 0;               // id of the note page last shown
         public bool AutoUpdate = true;
         public string UpdateRepo = "";         // "owner/LiteWall"; empty = the repository this build came from
 
@@ -167,6 +168,7 @@ namespace LiteWall
                         case "notespos": if (v.Length > 0 && !s.Layout.ContainsKey("note:1")) s.Layout["note:1"] = v; break;
                         case "listpos": if (v.Length > 0 && !s.Layout.ContainsKey("list")) s.Layout["list"] = v; break;
                         case "autoupdate": s.AutoUpdate = v == "1"; break;
+                        case "notepage": int.TryParse(v, out s.NotePage); break;
                         case "updaterepo": s.UpdateRepo = v; break;
                     }
                 }
@@ -201,6 +203,7 @@ namespace LiteWall
                 sb.AppendLine("ShowNotes=" + (ShowNotes ? "1" : "0"));
                 sb.AppendLine("NotesAutoHide=" + (NotesAutoHide ? "1" : "0"));
                 sb.AppendLine("NotesOpacity=" + NotesOpacity);
+                sb.AppendLine("NotePage=" + NotePage);
                 sb.AppendLine("AutoUpdate=" + (AutoUpdate ? "1" : "0"));
                 sb.AppendLine("# UpdateRepo: leave empty to use the GitHub repository this version was built from.");
                 sb.AppendLine("UpdateRepo=" + UpdateRepo);
@@ -631,7 +634,7 @@ namespace LiteWall
                 Directory.CreateDirectory(DeletedDir);
                 string src = NotePath(id);
                 if (!File.Exists(src)) return;
-                if (new FileInfo(src).Length == 0) { File.Delete(src); return; }
+                if (File.ReadAllText(src, Encoding.UTF8).Trim().Length == 0) { File.Delete(src); return; }
                 File.Move(src, Path.Combine(DeletedDir, "note-" + id + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".txt"));
             }
             catch { }
@@ -722,6 +725,9 @@ namespace LiteWall
             Native.SendMessage(Handle, Native.WM_NCLBUTTONDOWN, new IntPtr(Native.HTCAPTION), IntPtr.Zero);
         }
 
+        protected void SetTitle(string text) { title.Text = text; }
+        protected void SetTip(Control c, string text) { tips.SetToolTip(c, text); }
+
         protected void AddHeaderButton(string glyph, string tip, EventHandler click)
         {
             var b = new Label
@@ -788,42 +794,134 @@ namespace LiteWall
         public virtual void Flush() { }
     }
 
+    // One notes panel holding all your notes as pages: < > on the sides flip between them.
     class NotesForm : GlassPanel
     {
-        public readonly int Id;
+        readonly List<int> ids;
+        int index;
         readonly TextBox box;
+        readonly Label prev, next;
         readonly System.Windows.Forms.Timer saveTimer;
-        public event EventHandler NewNoteRequested;
-        public event EventHandler DeleteRequested;
+        bool loading;
+        public event EventHandler PageChanged;
 
-        public NotesForm(int id) : base("NOTE", new Size(280, 190))
+        static readonly Color ArrowIdle = Color.FromArgb(150, 156, 178);
+        static readonly Color ArrowOff = Color.FromArgb(52, 57, 72);
+
+        public NotesForm(List<int> noteIds, int startId) : base("NOTES", new Size(300, 200))
         {
-            Id = id;
-            AddHeaderButton("+", "New sticky note", delegate { if (NewNoteRequested != null) NewNoteRequested(this, EventArgs.Empty); });
-            AddHeaderButton("\u00D7", "Delete this note", delegate { if (DeleteRequested != null) DeleteRequested(this, EventArgs.Empty); });
+            ids = noteIds != null && noteIds.Count > 0 ? new List<int>(noteIds) : new List<int> { NotesStore.NewNote() };
+            index = Math.Max(0, ids.IndexOf(startId));
+
+            AddHeaderButton("+", "New note", delegate { AddPage(); });
+            AddHeaderButton("\u00D7", "Delete this note", delegate { DeleteCurrent(); });
+
+            // Arrows sit in the side margins, so the text keeps nearly all the width.
+            Padding = new Padding(2, 6, 6, 12);
+            header.Padding = new Padding(12, 0, 0, 0);
+
+            prev = Arrow("\u2039", "Previous note (Ctrl+Page Up)", -1);
+            prev.Dock = DockStyle.Left;
+            next = Arrow("\u203A", "Next note (Ctrl+Page Down)", +1);
+            next.Dock = DockStyle.Right;
 
             box = new TextBox
             {
                 Multiline = true, AcceptsReturn = true, WordWrap = true, ScrollBars = ScrollBars.None,
                 BorderStyle = BorderStyle.None, Dock = DockStyle.Fill, BackColor = Glass, ForeColor = Ink
             };
-            box.Text = NotesStore.LoadNote(id);
-            box.Select(box.TextLength, 0);
             saveTimer = new System.Windows.Forms.Timer { Interval = 700 };
-            saveTimer.Tick += delegate { saveTimer.Stop(); NotesStore.SaveNote(Id, box.Text); };
-            box.TextChanged += delegate { saveTimer.Stop(); saveTimer.Start(); };
+            saveTimer.Tick += delegate { saveTimer.Stop(); NotesStore.SaveNote(CurrentId, box.Text); };
+            box.TextChanged += delegate { if (loading) return; saveTimer.Stop(); saveTimer.Start(); };
             box.KeyDown += delegate(object s, KeyEventArgs e)
             {
                 LastTyping = DateTime.Now;
                 if (e.Control && e.KeyCode == Keys.A) { box.SelectAll(); e.SuppressKeyPress = true; }
+                else if (e.Control && e.KeyCode == Keys.PageUp) { Flip(-1); e.SuppressKeyPress = true; }
+                else if (e.Control && e.KeyCode == Keys.PageDown) { Flip(+1); e.SuppressKeyPress = true; }
             };
+
+            Controls.Add(prev);
+            Controls.Add(next);
             Controls.Add(box);
-            Arrange(box);
+            Arrange(box, prev, next);
+
+            ShowPage(false);
         }
 
+        public int CurrentId { get { return ids[index]; } }
         public bool IsEmpty { get { return box.Text.Trim().Length == 0; } }
+
+        Label Arrow(string glyph, string tip, int dir)
+        {
+            var a = new Label
+            {
+                Text = glyph, AutoSize = false, Width = 20, TextAlign = ContentAlignment.MiddleCenter,
+                ForeColor = ArrowIdle, BackColor = Glass, Font = new Font("Segoe UI", 18f), Cursor = Cursors.Hand
+            };
+            a.MouseEnter += delegate { if (ids.Count > 1) a.ForeColor = Accent; };
+            a.MouseLeave += delegate { UpdateArrows(); };
+            // MouseDown (not Click) so quick repeated clicks flip quickly instead of counting as a double-click.
+            a.MouseDown += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) Flip(dir); };
+            SetTip(a, tip);
+            return a;
+        }
+
+        public void Flip(int dir)
+        {
+            if (ids.Count < 2) return;
+            Flush();
+            index = (index + dir + ids.Count) % ids.Count;
+            ShowPage(true);
+        }
+
+        void ShowPage(bool raise)
+        {
+            loading = true;
+            box.Text = NotesStore.LoadNote(CurrentId);
+            loading = false;
+            box.Select(box.TextLength, 0);
+            SetTitle(ids.Count > 1 ? "NOTES   " + (index + 1) + " / " + ids.Count : "NOTES");
+            UpdateArrows();
+            if (raise && PageChanged != null) PageChanged(this, EventArgs.Empty);
+        }
+
+        void UpdateArrows()
+        {
+            var c = ids.Count > 1 ? ArrowIdle : ArrowOff;
+            prev.ForeColor = c;
+            next.ForeColor = c;
+        }
+
+        public void AddPage()
+        {
+            Flush();
+            ids.Add(NotesStore.NewNote());
+            index = ids.Count - 1;
+            ShowPage(true);
+            FocusText();
+        }
+
+        void DeleteCurrent()
+        {
+            if (!IsEmpty)
+            {
+                Busy = true;
+                var answer = MessageBox.Show(this, "Delete this note?\n\nIt's kept in the notes\\deleted folder in case you change your mind.",
+                    "LiteWall", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                Busy = false;
+                if (answer != DialogResult.Yes) return;
+            }
+            Flush();
+            NotesStore.TrashNote(CurrentId);
+            ids.RemoveAt(index);
+            if (ids.Count == 0) ids.Add(NotesStore.NewNote());   // always keep one page to write on
+            if (index >= ids.Count) index = ids.Count - 1;
+            ShowPage(true);
+        }
+
         public void FocusText() { try { Activate(); box.Focus(); box.Select(box.TextLength, 0); } catch { } }
-        public override void Flush() { saveTimer.Stop(); NotesStore.SaveNote(Id, box.Text); }
+        public override void Flush() { saveTimer.Stop(); NotesStore.SaveNote(CurrentId, box.Text); }
         protected override void OnFormClosing(FormClosingEventArgs e) { Flush(); base.OnFormClosing(e); }
     }
 
@@ -1078,7 +1176,7 @@ namespace LiteWall
     {
         readonly TrayApp app;
         ClockForm clock;
-        readonly List<NotesForm> notes = new List<NotesForm>();
+        NotesForm notes;
         ChecklistForm checklist;
         readonly System.Windows.Forms.Timer fadeTimer;
         readonly System.Windows.Forms.Timer clockTimer;
@@ -1116,9 +1214,12 @@ namespace LiteWall
 
             if (S.ShowNotes)
             {
-                var ids = NotesStore.NoteIds();
-                if (ids.Count == 0) ids.Add(NotesStore.NewNote());
-                foreach (var id in ids) AddNote(id, null);
+                MigrateLayout();
+                notes = new NotesForm(NotesStore.NoteIds(), S.NotePage);
+                notes.Moved += delegate { SaveLayout(); };
+                notes.PageChanged += delegate { S.NotePage = notes.CurrentId; S.Save(); };
+                PlaceFromLayout(notes, "notes", DefaultNotesSpot());
+                ShowPanel(notes);
 
                 checklist = new ChecklistForm();
                 checklist.Moved += delegate { SaveLayout(); };
@@ -1132,24 +1233,24 @@ namespace LiteWall
             else fadeTimer.Stop();
         }
 
-        IEnumerable<GlassPanel> Panels()
+        // v1.3 kept one position per note ("note:<id>"); the single panel takes the first one's.
+        void MigrateLayout()
         {
-            foreach (var n in notes) yield return n;
-            if (checklist != null) yield return checklist;
+            var old = S.Layout.Keys.Where(k => k.StartsWith("note:", StringComparison.OrdinalIgnoreCase)).ToList();
+            if (old.Count == 0) return;
+            if (!S.Layout.ContainsKey("notes"))
+            {
+                var first = old.OrderBy(k => { int n; return int.TryParse(k.Substring(5), out n) ? n : int.MaxValue; }).First();
+                S.Layout["notes"] = S.Layout[first];
+            }
+            foreach (var k in old) S.Layout.Remove(k);
+            S.Save();
         }
 
-        // ---------- notes
-        NotesForm AddNote(int id, Point? spot)
+        IEnumerable<GlassPanel> Panels()
         {
-            var n = new NotesForm(id);
-            n.Moved += delegate { SaveLayout(); };
-            n.NewNoteRequested += delegate { CreateNote(n); };
-            n.DeleteRequested += delegate { DeleteNote(n); };
-            if (spot.HasValue) n.Location = spot.Value;
-            else PlaceFromLayout(n, "note:" + id, DefaultNoteSpot(notes.Count, n.Size));
-            notes.Add(n);
-            ShowPanel(n);
-            return n;
+            if (notes != null) yield return notes;
+            if (checklist != null) yield return checklist;
         }
 
         void ShowPanel(GlassPanel p)
@@ -1159,79 +1260,34 @@ namespace LiteWall
             if (level > 0) p.Show();
         }
 
-        // Called from a note's "+" button, or from the tray / library (from = null).
-        public void CreateNote(NotesForm from)
+        // From the tray menu or library window: add a note page and show it.
+        public void CreateNote()
         {
-            if (!S.ShowNotes) { S.ShowNotes = true; S.Save(); Rebuild(); }
-            if (from == null && notes.Count > 0) from = notes[notes.Count - 1];
-            int id = NotesStore.NewNote();
-            Point spot = from == null ? DefaultNoteSpot(0, Size.Empty) : SpotNear(from);
-            var n = AddNote(id, spot);
-            SaveLayout();
+            if (!S.ShowNotes || notes == null) { S.ShowNotes = true; S.Save(); Rebuild(); }
+            if (notes == null) return;
             RevealFor(3);
-            n.FocusText();
-        }
-
-        void DeleteNote(NotesForm n)
-        {
-            if (!n.IsEmpty)
-            {
-                n.Busy = true;
-                var answer = MessageBox.Show(n, "Delete this note?\n\nIt's kept in the notes\\deleted folder in case you change your mind.",
-                    "LiteWall", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                n.Busy = false;
-                if (answer != DialogResult.Yes) return;
-            }
-            n.Flush();
-            NotesStore.TrashNote(n.Id);
-            S.Layout.Remove("note:" + n.Id);
-            notes.Remove(n);
-            try { n.Close(); n.Dispose(); } catch { }
-            SaveLayout();
+            notes.AddPage();
         }
 
         // ---------- placement
         Rectangle WorkArea { get { return Screen.PrimaryScreen.WorkingArea; } }
         int Gap { get { return Math.Max(10, WorkArea.Width / 140); } }
 
-        // First note top-right, then a column of notes to its left, three per column.
-        Point DefaultNoteSpot(int index, Size size)
+        Point DefaultNotesSpot()
         {
-            if (size.IsEmpty) size = notes.Count > 0 ? notes[0].Size : new Size(280, 190);
             var wa = WorkArea;
             int m = Gap * 3;
-            if (index == 0) return new Point(wa.Right - size.Width - m, wa.Top + m);
-            int col = 1 + (index - 1) / 3, row = (index - 1) % 3;
-            return new Point(wa.Right - m - size.Width - (size.Width + Gap) * col, wa.Top + m + row * (size.Height + Gap));
+            return new Point(wa.Right - notes.Width - m, wa.Top + m);
         }
 
         Point DefaultChecklistSpot()
         {
-            var first = notes.Count > 0 ? notes[0] : null;
-            var wa = WorkArea;
-            int m = Gap * 3;
-            if (first == null) return new Point(wa.Right - checklist.Width - m, wa.Top + m);
-            return new Point(first.Left, first.Bottom + Gap);
-        }
-
-        // Somewhere free next to 'from': left, below, above, right, then a small cascade.
-        Point SpotNear(NotesForm from)
-        {
-            var size = from.Size;
-            var tries = new[]
+            if (notes == null)
             {
-                new Point(from.Left - size.Width - Gap, from.Top),
-                new Point(from.Left, from.Bottom + Gap),
-                new Point(from.Left, from.Top - size.Height - Gap),
-                new Point(from.Right + Gap, from.Top),
-            };
-            var scr = Screen.FromControl(from).WorkingArea;
-            foreach (var p in tries)
-            {
-                var r = new Rectangle(p, size);
-                if (scr.Contains(r) && !Panels().Any(x => x.Bounds.IntersectsWith(r))) return p;
+                var wa = WorkArea;
+                return new Point(wa.Right - checklist.Width - Gap * 3, wa.Top + Gap * 3);
             }
-            return new Point(from.Left - Gap * 3, from.Top + Gap * 3);
+            return new Point(notes.Left, notes.Bottom + Gap);
         }
 
         void PlaceFromLayout(GlassPanel p, string key, Point fallback)
@@ -1260,7 +1316,7 @@ namespace LiteWall
 
         void SaveLayout()
         {
-            foreach (var n in notes) S.Layout["note:" + n.Id] = Pack(n);
+            if (notes != null) S.Layout["notes"] = Pack(notes);
             if (checklist != null) S.Layout["list"] = Pack(checklist);
             S.Save();
         }
@@ -1271,7 +1327,7 @@ namespace LiteWall
         {
             S.Layout.Clear();
             S.Save();
-            for (int i = 0; i < notes.Count; i++) notes[i].Location = DefaultNoteSpot(i, notes[i].Size);
+            if (notes != null) notes.Location = DefaultNotesSpot();
             if (checklist != null) checklist.Location = DefaultChecklistSpot();
             RevealFor(3);
         }
@@ -1351,7 +1407,7 @@ namespace LiteWall
         void DisposeForms()
         {
             foreach (var p in Panels().ToList()) { try { p.Flush(); p.Close(); p.Dispose(); } catch { } }
-            notes.Clear();
+            notes = null;
             checklist = null;
             try { if (clock != null) { clock.Close(); clock.Dispose(); } } catch { }
             clock = null;
@@ -1892,7 +1948,7 @@ namespace LiteWall
             m.Items.Add(new ToolStripMenuItem("Turn off wallpaper", null, delegate { SetVideo("*", null); }));
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add(new ToolStripMenuItem("Show clock", null, delegate { S.ShowClock = !S.ShowClock; WidgetsChanged(); }) { Checked = S.ShowClock });
-            m.Items.Add(new ToolStripMenuItem("New sticky note", null, delegate { Widgets.CreateNote(null); }));
+            m.Items.Add(new ToolStripMenuItem("New note", null, delegate { Widgets.CreateNote(); }));
             m.Items.Add(new ToolStripMenuItem("Show notes and checklist", null, delegate { S.ShowNotes = !S.ShowNotes; WidgetsChanged(); }) { Checked = S.ShowNotes });
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add(new ToolStripMenuItem("Start with Windows", null, delegate { StartWithWindows = !StartWithWindows; }) { Checked = StartWithWindows });
@@ -2094,8 +2150,8 @@ namespace LiteWall
             var glass = new TrackBar { Minimum = 40, Maximum = 100, TickFrequency = 10, Value = app.S.NotesOpacity, Width = 205, Height = 30 };
             glass.Scroll += delegate { app.S.NotesOpacity = glass.Value; app.ApplyGlass(); };
             side.Controls.Add(glass);
-            side.Controls.Add(MakeButton("New sticky note", delegate { app.Widgets.CreateNote(null); }));
-            side.Controls.Add(MakeButton("Reset notes positions", delegate { app.Widgets.ResetPositions(); }));
+            side.Controls.Add(MakeButton("New note", delegate { app.Widgets.CreateNote(); }));
+            side.Controls.Add(MakeButton("Reset notes position", delegate { app.Widgets.ResetPositions(); }));
 
             side.Controls.Add(Header("Updates"));
             side.Controls.Add(new Label { Text = "Version " + Updater.VersionText + (app.Updates != null && app.Updates.Configured ? "  \u00B7  from " + app.Updates.Repo : ""), AutoSize = true, MaximumSize = new Size(205, 0) });

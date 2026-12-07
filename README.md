@@ -48,11 +48,13 @@ Your settings are saved in `%APPDATA%\LiteWall\settings.ini`. If something goes 
 
 **The clock** sits in the top-left corner in a neon style that matches the wallpaper: a slanted condensed font (Bahnschrift, built into Windows) with a cyan glow on the time and a red-pink glow on the date. It uses your Windows time format and redraws once a minute. It never catches clicks, so anything under it can still be clicked. In the library window you can switch it to a plain **Clean** style or move it to another corner.
 
-**Sticky notes and the checklist** are panels of dark, see-through glass on the right of your main screen.
+**Notes and the checklist** are panels of dark, see-through glass on the right of your main screen.
 
-- **Sticky notes:** type anything and it saves as you go. You can have as many as you like:
-  - **+** in a note's title bar makes a new note next to it. You can also use **New sticky note** in the tray menu or the library window.
-  - **×** deletes a note. If it has text in it, LiteWall asks first, and keeps a copy in `notes\deleted` in case you change your mind.
+- **Notes:** one panel that holds all your notes as pages. Type anything and it saves as you go.
+  - **‹** and **›** on the panel's left and right edges flip to the previous and next note. The title shows which one you're on, for example **NOTES 2 / 4**. With the cursor in a note, Ctrl+Page Up and Ctrl+Page Down flip too.
+  - **+** in the title bar adds a new note and jumps to it. **New note** in the tray menu or the library window does the same.
+  - **×** deletes the note you're looking at. If it has text in it, LiteWall asks first, and keeps a copy in `notes\deleted` in case you change your mind.
+  - It reopens on the note you last had open.
 - **Checklist:** type in the top box and press Enter to add an item.
   - Click the circle to tick an item off. Ticked items are crossed out.
   - Right-click an item to edit or delete it.
@@ -62,7 +64,7 @@ Your settings are saved in `%APPDATA%\LiteWall\settings.ini`. If something goes 
 - **Glass strength** in the library window controls how see-through the panels are.
 - The panels sit **just above the wallpaper and below every app**, and they stay put when you press Win+D.
 
-Your notes are plain text files in `%APPDATA%\LiteWall\notes`, one file per note, and the checklist is in `checklist.txt`. You can back them up or edit them by hand.
+Your notes are plain text files in `%APPDATA%\LiteWall\notes`, one file per page, and the checklist is in `checklist.txt`. You can back them up or edit them by hand.
 
 To hide either widget, right-click the tray icon and untick **Show clock** or **Show notes and checklist**. The library window has the same options.
 
