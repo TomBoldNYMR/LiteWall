@@ -80,11 +80,11 @@ A notification appears when an update is ready; click it to install straight awa
 
 ### Publishing a new version (for whoever maintains the repository)
 
-1. In `LiteWall.cs`, raise the three version lines near the top (for example `1.3.0` → `1.3.1`).
-2. Add a `## 1.3.1` section at the top of `CHANGELOG.md`. It becomes the release notes.
-3. Commit, then push a tag that matches: `git tag v1.3.1 && git push origin main v1.3.1`.
+1. In `LiteWall.cs`, raise the three version lines near the top (for example `1.3.1` → `1.3.2`).
+2. Add a `## 1.3.2` section at the top of `CHANGELOG.md`. It becomes the release notes.
+3. Commit and push to `main`.
 
-GitHub Actions (`.github/workflows/release.yml`) then builds `LiteWall.exe` and the setup `.exe` from the source, publishes the release with `latest.json`, and every installed copy picks it up.
+That's all. GitHub Actions (`.github/workflows/release.yml`) sees the new version number, compiles `LiteWall.exe` on Windows, builds the setup `.exe`, and publishes the release with `latest.json`. Every installed copy picks it up within a few hours. Pushes that keep the same version number don't publish anything. **Run workflow** on the Actions tab rebuilds the current version if you ever need to.
 
 ## Getting the lowest memory use
 
