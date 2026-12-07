@@ -2,6 +2,11 @@
 
 Each release's notes on GitHub come from its section here.
 
+## 1.5.0
+
+- **Locked notes.** The padlock in the notes panel locks the current note with a password (AES-256). A locked note shows only a password box until you unlock it, and it locks itself again when you flip notes, when the panel fades, or when you lock your PC. Right-click the padlock to change or remove the password. If you forget the password, the note can't be recovered.
+- **− deletes the note you're on** (it replaces the × button). Locked notes need unlocking before they can be deleted.
+
 ## 1.4.1
 
 - **Fixed: automatic updates didn't turn on.** 1.3.1 and 1.4.0 were built without the GitHub address they check for updates, so they said "Updates aren't set up yet". Install this version once by hand; it updates itself from then on.

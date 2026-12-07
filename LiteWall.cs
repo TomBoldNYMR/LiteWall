@@ -35,9 +35,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("LiteWall")]
 [assembly: System.Reflection.AssemblyProduct("LiteWall")]
-[assembly: System.Reflection.AssemblyVersion("1.4.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.4.1.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.4.1")]
+[assembly: System.Reflection.AssemblyVersion("1.5.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.5.0")]
 
 namespace LiteWall
 {
@@ -587,6 +587,27 @@ namespace LiteWall
         public class Item { public string Text; public bool Done; public override string ToString() { return Text; } }
 
         public static string NotePath(int id) { return Path.Combine(NotesDir, "note-" + id + ".txt"); }
+        public static string LockedPath(int id) { return Path.Combine(NotesDir, "note-" + id + ".locked"); }
+        public static bool IsLocked(int id) { return File.Exists(LockedPath(id)); }
+        public static byte[] LoadLocked(int id) { return File.ReadAllBytes(LockedPath(id)); }
+
+        // Writes the encrypted note safely (new file, then swap) and removes any plain-text copy.
+        public static void SaveLocked(int id, byte[] blob)
+        {
+            Directory.CreateDirectory(NotesDir);
+            string target = LockedPath(id), tmp = target + ".tmp";
+            File.WriteAllBytes(tmp, blob);
+            if (File.Exists(target)) File.Replace(tmp, target, null);
+            else File.Move(tmp, target);
+            if (File.Exists(NotePath(id))) File.Delete(NotePath(id));
+        }
+
+        // Turns a locked note back into plain text.
+        public static void Unlock(int id, string text)
+        {
+            SaveNote(id, text);
+            try { if (File.Exists(LockedPath(id))) File.Delete(LockedPath(id)); } catch { }
+        }
 
         // Ids of the sticky notes, oldest first. Moves a v1.2 notes.txt in as note 1.
         public static List<int> NoteIds()
@@ -596,11 +617,13 @@ namespace LiteWall
             {
                 Directory.CreateDirectory(NotesDir);
                 if (File.Exists(OldNotesPath) && !File.Exists(NotePath(1))) File.Move(OldNotesPath, NotePath(1));
-                foreach (var f in Directory.GetFiles(NotesDir, "note-*.txt"))
+                foreach (var f in Directory.GetFiles(NotesDir, "note-*"))
                 {
+                    string ext = Path.GetExtension(f).ToLowerInvariant();
+                    if (ext != ".txt" && ext != ".locked") continue;
                     int id;
                     string name = Path.GetFileNameWithoutExtension(f);
-                    if (name.Length > 5 && int.TryParse(name.Substring(5), out id)) ids.Add(id);
+                    if (name.Length > 5 && int.TryParse(name.Substring(5), out id) && !ids.Contains(id)) ids.Add(id);
                 }
             }
             catch { }
@@ -632,10 +655,13 @@ namespace LiteWall
             try
             {
                 Directory.CreateDirectory(DeletedDir);
+                string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+                // A locked note goes to the bin still encrypted.
+                if (File.Exists(LockedPath(id))) File.Move(LockedPath(id), Path.Combine(DeletedDir, "note-" + id + "-" + stamp + ".locked"));
                 string src = NotePath(id);
                 if (!File.Exists(src)) return;
                 if (File.ReadAllText(src, Encoding.UTF8).Trim().Length == 0) { File.Delete(src); return; }
-                File.Move(src, Path.Combine(DeletedDir, "note-" + id + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".txt"));
+                File.Move(src, Path.Combine(DeletedDir, "note-" + id + "-" + stamp + ".txt"));
             }
             catch { }
         }
@@ -666,6 +692,190 @@ namespace LiteWall
             }
             catch { }
         }
+    }
+
+    // ------------------------------------------------------------------ password-locked notes
+    //
+    // A locked note is stored as notes\note-<id>.locked instead of note-<id>.txt:
+    //   "LWLOCK1" | iterations (int32) | salt (16) | IV (16) | AES-256-CBC ciphertext | HMAC-SHA256 (32)
+    // Keys come from the password with PBKDF2-SHA256 (200,000 rounds): 32 bytes to encrypt,
+    // 32 bytes to authenticate. The HMAC covers everything before it, so a wrong password or a
+    // tampered file is detected before anything is decrypted. There is no way to recover a
+    // note without its password.
+    static class NoteCrypto
+    {
+        const int Rounds = 200000;
+        static readonly byte[] Magic = Encoding.ASCII.GetBytes("LWLOCK1");
+
+        public sealed class Keys
+        {
+            public byte[] Salt, Enc, Mac;
+            public int Rounds;
+            public void Clear()
+            {
+                if (Enc != null) Array.Clear(Enc, 0, Enc.Length);
+                if (Mac != null) Array.Clear(Mac, 0, Mac.Length);
+            }
+        }
+
+        public static Keys NewKeys(string password)
+        {
+            var salt = new byte[16];
+            using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(salt);
+            return Derive(password, salt, Rounds);
+        }
+
+        static Keys Derive(string password, byte[] salt, int rounds)
+        {
+            using (var kdf = new Rfc2898DeriveBytes(password, salt, rounds, HashAlgorithmName.SHA256))
+            {
+                byte[] both = kdf.GetBytes(64);
+                var k = new Keys { Salt = salt, Rounds = rounds, Enc = new byte[32], Mac = new byte[32] };
+                Buffer.BlockCopy(both, 0, k.Enc, 0, 32);
+                Buffer.BlockCopy(both, 32, k.Mac, 0, 32);
+                Array.Clear(both, 0, both.Length);
+                return k;
+            }
+        }
+
+        public static byte[] Encrypt(string text, Keys k)
+        {
+            byte[] plain = Encoding.UTF8.GetBytes(text ?? "");
+            using (var aes = Aes.Create())
+            {
+                aes.KeySize = 256;
+                aes.Mode = CipherMode.CBC;
+                aes.Padding = PaddingMode.PKCS7;
+                aes.Key = k.Enc;
+                aes.GenerateIV();
+                byte[] cipher;
+                using (var enc = aes.CreateEncryptor()) cipher = enc.TransformFinalBlock(plain, 0, plain.Length);
+                Array.Clear(plain, 0, plain.Length);
+
+                using (var ms = new MemoryStream())
+                {
+                    ms.Write(Magic, 0, Magic.Length);
+                    ms.Write(BitConverter.GetBytes(k.Rounds), 0, 4);
+                    ms.Write(k.Salt, 0, 16);
+                    ms.Write(aes.IV, 0, 16);
+                    ms.Write(cipher, 0, cipher.Length);
+                    byte[] body = ms.ToArray();
+                    byte[] tag;
+                    using (var h = new HMACSHA256(k.Mac)) tag = h.ComputeHash(body);
+                    ms.Write(tag, 0, tag.Length);
+                    return ms.ToArray();
+                }
+            }
+        }
+
+        // Returns the keys (and the text) if the password is right, or null if it isn't.
+        public static Keys Unlock(byte[] blob, string password, out string text)
+        {
+            text = null;
+            int head = Magic.Length + 4 + 16 + 16;
+            if (blob == null || blob.Length < head + 16 + 32) throw new InvalidDataException("This locked note is damaged.");
+            for (int i = 0; i < Magic.Length; i++)
+                if (blob[i] != Magic[i]) throw new InvalidDataException("This isn't a LiteWall locked note.");
+
+            int rounds = BitConverter.ToInt32(blob, Magic.Length);
+            if (rounds < 10000 || rounds > 10000000) throw new InvalidDataException("This locked note is damaged.");
+            var salt = new byte[16];
+            var iv = new byte[16];
+            Buffer.BlockCopy(blob, Magic.Length + 4, salt, 0, 16);
+            Buffer.BlockCopy(blob, Magic.Length + 20, iv, 0, 16);
+
+            var k = Derive(password, salt, rounds);
+            int bodyLen = blob.Length - 32;
+            byte[] expected;
+            using (var h = new HMACSHA256(k.Mac)) expected = h.ComputeHash(blob, 0, bodyLen);
+            int diff = 0;
+            for (int i = 0; i < 32; i++) diff |= expected[i] ^ blob[bodyLen + i];
+            if (diff != 0) { k.Clear(); return null; }   // wrong password (or the file was changed)
+
+            using (var aes = Aes.Create())
+            {
+                aes.KeySize = 256;
+                aes.Mode = CipherMode.CBC;
+                aes.Padding = PaddingMode.PKCS7;
+                aes.Key = k.Enc;
+                aes.IV = iv;
+                using (var dec = aes.CreateDecryptor())
+                {
+                    byte[] plain = dec.TransformFinalBlock(blob, head, bodyLen - head);
+                    text = Encoding.UTF8.GetString(plain);
+                    Array.Clear(plain, 0, plain.Length);
+                }
+            }
+            return k;
+        }
+    }
+
+    // Small dark dialog for choosing (or changing) a note's password.
+    class PasswordDialog : Form
+    {
+        readonly TextBox first, second;
+        readonly Label error;
+        public string Password { get; private set; }
+
+        public PasswordDialog(string title, string action)
+        {
+            Text = title;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false; ShowIcon = false;
+            StartPosition = FormStartPosition.CenterParent;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96f, 96f);
+            BackColor = GlassPanel.Glass;
+            ForeColor = GlassPanel.Ink;
+            Font = new Font("Segoe UI", 10f);
+            ClientSize = new Size(340, 236);
+            Padding = new Padding(16);
+
+            var stack = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, BackColor = GlassPanel.Glass };
+            stack.Controls.Add(new Label { Text = "New password", AutoSize = true, ForeColor = GlassPanel.Dim });
+            first = Field();
+            stack.Controls.Add(first);
+            stack.Controls.Add(new Label { Text = "Type it again", AutoSize = true, ForeColor = GlassPanel.Dim, Margin = new Padding(3, 8, 3, 3) });
+            second = Field();
+            stack.Controls.Add(second);
+            stack.Controls.Add(new Label
+            {
+                Text = "If you forget this password, the note can't be recovered. There's no way to reset it.",
+                AutoSize = true, MaximumSize = new Size(300, 0), ForeColor = Color.FromArgb(240, 190, 110), Margin = new Padding(3, 10, 3, 3)
+            });
+            error = new Label { Text = "", AutoSize = true, ForeColor = Color.FromArgb(255, 120, 130) };
+            stack.Controls.Add(error);
+
+            var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft, Height = 36, BackColor = GlassPanel.Glass };
+            var ok = new Button { Text = action, Width = 96, Height = 30, FlatStyle = FlatStyle.Flat, BackColor = GlassPanel.Field, ForeColor = GlassPanel.Ink };
+            var cancel = new Button { Text = "Cancel", Width = 96, Height = 30, FlatStyle = FlatStyle.Flat, BackColor = GlassPanel.Glass, ForeColor = GlassPanel.Ink, DialogResult = DialogResult.Cancel };
+            ok.Click += delegate { Accept(); };
+            buttons.Controls.Add(ok);
+            buttons.Controls.Add(cancel);
+            AcceptButton = ok;
+            CancelButton = cancel;
+
+            Controls.Add(stack);
+            Controls.Add(buttons);
+            first.TextChanged += delegate { error.Text = ""; };
+            second.TextChanged += delegate { error.Text = ""; };
+        }
+
+        static TextBox Field()
+        {
+            return new TextBox { UseSystemPasswordChar = true, Width = 300, BorderStyle = BorderStyle.FixedSingle, BackColor = GlassPanel.Field, ForeColor = GlassPanel.Ink };
+        }
+
+        void Accept()
+        {
+            if (first.Text.Length < 4) { error.Text = "Use at least 4 characters."; first.Focus(); return; }
+            if (first.Text != second.Text) { error.Text = "The two passwords don't match."; second.Focus(); second.SelectAll(); return; }
+            Password = first.Text;
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Native.StyleGlassWindow(Handle); }
     }
 
     // ------------------------------------------------------------------ smoky glass panel base
@@ -728,7 +938,9 @@ namespace LiteWall
         protected void SetTitle(string text) { title.Text = text; }
         protected void SetTip(Control c, string text) { tips.SetToolTip(c, text); }
 
-        protected void AddHeaderButton(string glyph, string tip, EventHandler click)
+        public virtual void OnFadedOut() { }
+
+        protected Label AddHeaderButton(string glyph, string tip, EventHandler click)
         {
             var b = new Label
             {
@@ -740,6 +952,7 @@ namespace LiteWall
             b.Click += click;
             tips.SetToolTip(b, tip);
             buttons.Controls.Add(b);
+            return b;
         }
 
         // Fixes the docking order: 'stack' top-to-bottom under the header, then 'fill' takes the rest.
@@ -795,26 +1008,40 @@ namespace LiteWall
     }
 
     // One notes panel holding all your notes as pages: < > on the sides flip between them.
+    // + adds a note, - deletes the one you're on, and the padlock locks it with a password.
     class NotesForm : GlassPanel
     {
         readonly List<int> ids;
         int index;
         readonly TextBox box;
-        readonly Label prev, next;
+        readonly Label prev, next, lockButton;
+        readonly Panel lockedView;
+        readonly TextBox password;
+        readonly Label unlockError;
+        readonly ContextMenuStrip lockMenu;
         readonly System.Windows.Forms.Timer saveTimer;
+        NoteCrypto.Keys openKeys;   // set while a locked note is unlocked
         bool loading;
         public event EventHandler PageChanged;
 
         static readonly Color ArrowIdle = Color.FromArgb(150, 156, 178);
         static readonly Color ArrowOff = Color.FromArgb(52, 57, 72);
+        const string GlyphLock = "\uE72E", GlyphUnlock = "\uE785";   // Segoe MDL2 Assets
 
         public NotesForm(List<int> noteIds, int startId) : base("NOTES", new Size(300, 200))
         {
             ids = noteIds != null && noteIds.Count > 0 ? new List<int>(noteIds) : new List<int> { NotesStore.NewNote() };
             index = Math.Max(0, ids.IndexOf(startId));
 
+            lockButton = AddHeaderButton(GlyphLock, "Lock this note with a password", delegate { LockButtonClicked(); });
+            lockButton.Font = new Font(Fonts.Family("Segoe MDL2 Assets", "Segoe Fluent Icons", "Segoe UI Symbol"), 10.5f);
+            lockButton.MouseUp += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Right) ShowLockMenu(); };
             AddHeaderButton("+", "New note", delegate { AddPage(); });
-            AddHeaderButton("\u00D7", "Delete this note", delegate { DeleteCurrent(); });
+            AddHeaderButton("\u2212", "Delete this note", delegate { DeleteCurrent(); });
+
+            lockMenu = new ContextMenuStrip();
+            lockMenu.Opened += delegate { Busy = true; };
+            lockMenu.Closed += delegate { Busy = false; };
 
             // Arrows sit in the side margins, so the text keeps nearly all the width.
             Padding = new Padding(2, 6, 6, 12);
@@ -831,7 +1058,7 @@ namespace LiteWall
                 BorderStyle = BorderStyle.None, Dock = DockStyle.Fill, BackColor = Glass, ForeColor = Ink
             };
             saveTimer = new System.Windows.Forms.Timer { Interval = 700 };
-            saveTimer.Tick += delegate { saveTimer.Stop(); NotesStore.SaveNote(CurrentId, box.Text); };
+            saveTimer.Tick += delegate { saveTimer.Stop(); Persist(); };
             box.TextChanged += delegate { if (loading) return; saveTimer.Stop(); saveTimer.Start(); };
             box.KeyDown += delegate(object s, KeyEventArgs e)
             {
@@ -841,15 +1068,56 @@ namespace LiteWall
                 else if (e.Control && e.KeyCode == Keys.PageDown) { Flip(+1); e.SuppressKeyPress = true; }
             };
 
+            // ---- what a locked note shows: a padlock and a password box
+            lockedView = new Panel { Dock = DockStyle.Fill, BackColor = Glass, Visible = false };
+            var spacer = new Panel { Dock = DockStyle.Top, Height = 10, BackColor = Glass };
+            var icon = new Label
+            {
+                Text = GlyphLock, Dock = DockStyle.Top, Height = 40, TextAlign = ContentAlignment.MiddleCenter, ForeColor = Dim,
+                Font = new Font(Fonts.Family("Segoe MDL2 Assets", "Segoe Fluent Icons", "Segoe UI Symbol"), 20f)
+            };
+            var caption = new Label { Text = "This note is locked", Dock = DockStyle.Top, Height = 26, TextAlign = ContentAlignment.MiddleCenter, ForeColor = Dim };
+            var row = new Panel { Dock = DockStyle.Top, Height = 30, BackColor = Field, Padding = new Padding(8, 6, 4, 2) };
+            password = new TextBox { Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, BackColor = Field, ForeColor = Ink, UseSystemPasswordChar = true };
+            password.HandleCreated += delegate { Native.SendMessage(password.Handle, Native.EM_SETCUEBANNER, new IntPtr(1), "Password"); };
+            password.KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                LastTyping = DateTime.Now;
+                if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; TryUnlock(); }
+                else if (e.KeyCode == Keys.Escape) { password.Clear(); e.SuppressKeyPress = true; }
+            };
+            password.TextChanged += delegate { unlockError.Text = ""; };
+            var unlock = new Label { Text = "Unlock", Dock = DockStyle.Right, Width = 64, TextAlign = ContentAlignment.MiddleCenter, ForeColor = Accent, Cursor = Cursors.Hand };
+            unlock.Click += delegate { TryUnlock(); };
+            row.Controls.Add(password);
+            row.Controls.Add(unlock);
+            unlockError = new Label { Text = "", Dock = DockStyle.Top, Height = 24, TextAlign = ContentAlignment.MiddleCenter, ForeColor = Color.FromArgb(255, 120, 130) };
+            // Dock order: the last one added sits at the top.
+            lockedView.Controls.Add(unlockError);
+            lockedView.Controls.Add(row);
+            lockedView.Controls.Add(caption);
+            lockedView.Controls.Add(icon);
+            lockedView.Controls.Add(spacer);
+            lockedView.Resize += delegate
+            {
+                int content = icon.Height + caption.Height + row.Height + unlockError.Height;
+                spacer.Height = Math.Max(0, (lockedView.ClientSize.Height - content) / 2 - 6);
+            };
+
             Controls.Add(prev);
             Controls.Add(next);
             Controls.Add(box);
+            Controls.Add(lockedView);
             Arrange(box, prev, next);
+            lockedView.BringToFront();
+            box.BringToFront();
 
             ShowPage(false);
         }
 
         public int CurrentId { get { return ids[index]; } }
+        bool CurrentIsLocked { get { return NotesStore.IsLocked(CurrentId); } }
+        bool ShowingLocked { get { return CurrentIsLocked && openKeys == null; } }
         public bool IsEmpty { get { return box.Text.Trim().Length == 0; } }
 
         Label Arrow(string glyph, string tip, int dir)
@@ -867,21 +1135,33 @@ namespace LiteWall
             return a;
         }
 
+        // ---------- pages
         public void Flip(int dir)
         {
             if (ids.Count < 2) return;
             Flush();
+            Relock();
             index = (index + dir + ids.Count) % ids.Count;
             ShowPage(true);
         }
 
         void ShowPage(bool raise)
         {
+            bool locked = ShowingLocked;
             loading = true;
-            box.Text = NotesStore.LoadNote(CurrentId);
+            box.Text = locked ? "" : (CurrentIsLocked ? box.Text : NotesStore.LoadNote(CurrentId));
             loading = false;
-            box.Select(box.TextLength, 0);
+            box.Visible = !locked;
+            lockedView.Visible = locked;
+            password.Clear();
+            unlockError.Text = "";
+            if (!locked) box.Select(box.TextLength, 0);
+
             SetTitle(ids.Count > 1 ? "NOTES   " + (index + 1) + " / " + ids.Count : "NOTES");
+            lockButton.Text = CurrentIsLocked && !locked ? GlyphUnlock : GlyphLock;
+            lockButton.ForeColor = CurrentIsLocked ? Accent : Dim;
+            SetTip(lockButton, !CurrentIsLocked ? "Lock this note with a password"
+                : locked ? "Locked - type the password below" : "Lock it again (right-click for more)");
             UpdateArrows();
             if (raise && PageChanged != null) PageChanged(this, EventArgs.Empty);
         }
@@ -896,6 +1176,7 @@ namespace LiteWall
         public void AddPage()
         {
             Flush();
+            Relock();
             ids.Add(NotesStore.NewNote());
             index = ids.Count - 1;
             ShowPage(true);
@@ -904,15 +1185,24 @@ namespace LiteWall
 
         void DeleteCurrent()
         {
+            if (ShowingLocked)
+            {
+                Busy = true;
+                MessageBox.Show(this, "Unlock this note first, then you can delete it.", "LiteWall", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                Busy = false;
+                return;
+            }
             if (!IsEmpty)
             {
                 Busy = true;
-                var answer = MessageBox.Show(this, "Delete this note?\n\nIt's kept in the notes\\deleted folder in case you change your mind.",
+                var answer = MessageBox.Show(this, "Delete this note?\n\nIt's kept in the notes\\deleted folder in case you change your mind" +
+                    (CurrentIsLocked ? " (still locked with its password)." : "."),
                     "LiteWall", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                 Busy = false;
                 if (answer != DialogResult.Yes) return;
             }
             Flush();
+            ForgetKeys();
             NotesStore.TrashNote(CurrentId);
             ids.RemoveAt(index);
             if (ids.Count == 0) ids.Add(NotesStore.NewNote());   // always keep one page to write on
@@ -920,9 +1210,147 @@ namespace LiteWall
             ShowPage(true);
         }
 
-        public void FocusText() { try { Activate(); box.Focus(); box.Select(box.TextLength, 0); } catch { } }
-        public override void Flush() { saveTimer.Stop(); NotesStore.SaveNote(CurrentId, box.Text); }
-        protected override void OnFormClosing(FormClosingEventArgs e) { Flush(); base.OnFormClosing(e); }
+        // ---------- locking
+        void LockButtonClicked()
+        {
+            if (!CurrentIsLocked) { SetPassword(); return; }
+            if (openKeys != null) { Flush(); Relock(); return; }   // lock it again
+            password.Focus();
+        }
+
+        void ShowLockMenu()
+        {
+            if (!CurrentIsLocked || openKeys == null) return;
+            lockMenu.Items.Clear();
+            lockMenu.Items.Add("Lock now", null, delegate { Flush(); Relock(); });
+            lockMenu.Items.Add("Change password...", null, delegate { ChangePassword(); });
+            lockMenu.Items.Add("Remove password", null, delegate { RemovePassword(); });
+            lockMenu.Show(lockButton, new Point(0, lockButton.Height));
+        }
+
+        void SetPassword()
+        {
+            string pw = AskForNewPassword("Lock this note", "Lock");
+            if (pw == null) return;
+            saveTimer.Stop();
+            UseWaitCursor = true;
+            try
+            {
+                var keys = NoteCrypto.NewKeys(pw);
+                NotesStore.SaveLocked(CurrentId, NoteCrypto.Encrypt(box.Text, keys));   // also removes the plain copy
+                keys.Clear();
+                LiteLog.Write("Note " + CurrentId + " locked.");
+            }
+            catch (Exception ex) { LiteLog.Crash("locking a note", ex); Busy = true; MessageBox.Show(this, "Couldn't lock this note: " + ex.Message, "LiteWall"); Busy = false; }
+            finally { UseWaitCursor = false; }
+            loading = true;
+            box.Text = "";
+            loading = false;
+            ShowPage(false);
+        }
+
+        void ChangePassword()
+        {
+            string pw = AskForNewPassword("Change password", "Change");
+            if (pw == null || openKeys == null) return;
+            saveTimer.Stop();
+            UseWaitCursor = true;
+            try
+            {
+                var keys = NoteCrypto.NewKeys(pw);
+                NotesStore.SaveLocked(CurrentId, NoteCrypto.Encrypt(box.Text, keys));
+                openKeys.Clear();
+                openKeys = keys;
+            }
+            catch (Exception ex) { LiteLog.Crash("changing a note password", ex); }
+            finally { UseWaitCursor = false; }
+        }
+
+        void RemovePassword()
+        {
+            if (openKeys == null) return;
+            Busy = true;
+            var answer = MessageBox.Show(this, "Remove the password from this note?\n\nIt will be saved as ordinary text again.",
+                "LiteWall", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            Busy = false;
+            if (answer != DialogResult.Yes) return;
+            saveTimer.Stop();
+            NotesStore.Unlock(CurrentId, box.Text);
+            ForgetKeys();
+            ShowPage(false);
+        }
+
+        string AskForNewPassword(string title, string action)
+        {
+            Busy = true;
+            try
+            {
+                using (var d = new PasswordDialog(title, action))
+                    return d.ShowDialog(this) == DialogResult.OK ? d.Password : null;
+            }
+            finally { Busy = false; }
+        }
+
+        void TryUnlock()
+        {
+            if (!ShowingLocked || password.Text.Length == 0) return;
+            string text;
+            NoteCrypto.Keys keys = null;
+            UseWaitCursor = true;
+            Application.DoEvents();
+            try { keys = NoteCrypto.Unlock(NotesStore.LoadLocked(CurrentId), password.Text, out text); }
+            catch (Exception ex) { text = null; unlockError.Text = ex.Message; LiteLog.Crash("unlocking a note", ex); }
+            finally { UseWaitCursor = false; }
+            password.Clear();
+            if (keys == null)
+            {
+                if (unlockError.Text.Length == 0) unlockError.Text = "Wrong password";
+                password.Focus();
+                return;
+            }
+            openKeys = keys;
+            loading = true;
+            box.Text = text;
+            loading = false;
+            ShowPage(false);
+            FocusText();
+        }
+
+        // Hides an unlocked note again and forgets its keys.
+        public void Relock()
+        {
+            if (openKeys == null) return;
+            saveTimer.Stop();
+            Persist();
+            ForgetKeys();
+            loading = true;
+            box.Text = "";
+            loading = false;
+            ShowPage(false);
+        }
+
+        void ForgetKeys()
+        {
+            if (openKeys != null) { openKeys.Clear(); openKeys = null; }
+        }
+
+        public override void OnFadedOut() { Relock(); }
+
+        // Saves the current page: encrypted if it's a locked note, as plain text otherwise.
+        void Persist()
+        {
+            if (CurrentIsLocked)
+            {
+                if (openKeys == null) return;   // still locked: nothing to save
+                try { NotesStore.SaveLocked(CurrentId, NoteCrypto.Encrypt(box.Text, openKeys)); }
+                catch (Exception ex) { LiteLog.Crash("saving a locked note", ex); }
+            }
+            else NotesStore.SaveNote(CurrentId, box.Text);
+        }
+
+        public void FocusText() { try { Activate(); if (ShowingLocked) password.Focus(); else { box.Focus(); box.Select(box.TextLength, 0); } } catch { } }
+        public override void Flush() { saveTimer.Stop(); Persist(); }
+        protected override void OnFormClosing(FormClosingEventArgs e) { Flush(); ForgetKeys(); base.OnFormClosing(e); }
     }
 
     class ChecklistForm : GlassPanel
@@ -1384,7 +1812,7 @@ namespace LiteWall
             {
                 try
                 {
-                    if (level <= 0) { if (p.Visible) p.Hide(); }
+                    if (level <= 0) { if (p.Visible) { p.Hide(); p.OnFadedOut(); } }
                     else { p.Opacity = Math.Max(0.01, op); if (!p.Visible) p.Show(); }
                 }
                 catch { }
@@ -1403,6 +1831,9 @@ namespace LiteWall
 
         // ---------- teardown
         public void FlushAll() { foreach (var p in Panels()) { try { p.Flush(); } catch { } } }
+
+        // Locks any unlocked note again (used when the PC is locked).
+        public void RelockNotes() { try { if (notes != null) notes.Relock(); } catch { } }
 
         void DisposeForms()
         {
@@ -1903,7 +2334,11 @@ namespace LiteWall
 
         void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
         {
-            if (e.Reason == SessionSwitchReason.SessionLock || e.Reason == SessionSwitchReason.ConsoleDisconnect) locked = true;
+            if (e.Reason == SessionSwitchReason.SessionLock || e.Reason == SessionSwitchReason.ConsoleDisconnect)
+            {
+                locked = true;
+                if (Widgets != null) Widgets.RelockNotes();
+            }
             if (e.Reason == SessionSwitchReason.SessionUnlock || e.Reason == SessionSwitchReason.ConsoleConnect) locked = false;
             Watch();
         }

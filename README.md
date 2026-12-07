@@ -53,7 +53,8 @@ Your settings are saved in `%APPDATA%\LiteWall\settings.ini`. If something goes 
 - **Notes:** one panel that holds all your notes as pages. Type anything and it saves as you go.
   - **‹** and **›** on the panel's left and right edges flip to the previous and next note. The title shows which one you're on, for example **NOTES 2 / 4**. With the cursor in a note, Ctrl+Page Up and Ctrl+Page Down flip too.
   - **+** in the title bar adds a new note and jumps to it. **New note** in the tray menu or the library window does the same.
-  - **×** deletes the note you're looking at. If it has text in it, LiteWall asks first, and keeps a copy in `notes\deleted` in case you change your mind.
+  - **−** deletes the note you're looking at. If it has text in it, LiteWall asks first, and keeps a copy in `notes\deleted` in case you change your mind.
+  - **The padlock** locks a note with a password. See "Locked notes" below.
   - It reopens on the note you last had open.
 - **Checklist:** type in the top box and press Enter to add an item.
   - Click the circle to tick an item off. Ticked items are crossed out.
@@ -67,6 +68,22 @@ Your settings are saved in `%APPDATA%\LiteWall\settings.ini`. If something goes 
 Your notes are plain text files in `%APPDATA%\LiteWall\notes`, one file per page, and the checklist is in `checklist.txt`. You can back them up or edit them by hand.
 
 To hide either widget, right-click the tray icon and untick **Show clock** or **Show notes and checklist**. The library window has the same options.
+
+## Locked notes
+
+Click the **padlock** in the notes panel's title bar to lock the note you're on. You'll be asked for a password, twice. The note is then encrypted, and the panel shows only a padlock and a password box until you type the password and press Enter.
+
+- **While a note is unlocked** you can read and edit it as normal. Every save is encrypted, so the text never sits on the disk unencrypted.
+- **It locks itself again** when you flip to another note, when the panel fades out, when you lock your PC (Win+L), or when you click the padlock. Right-click the padlock on an unlocked note to **change its password** or **remove the password**.
+- **To delete a locked note**, unlock it first, then click **−**. The copy kept in `notes\deleted` stays encrypted.
+- **If you forget a note's password, that note can't be recovered.** There's no reset or back door; that's what makes the lock worth having.
+
+How it's protected: AES-256 encryption with a key made from your password using PBKDF2-SHA256 (200,000 rounds), plus an HMAC-SHA256 check that refuses wrong passwords and spots a damaged or altered file. A locked note is stored as `notes\note-<n>.locked`.
+
+What it doesn't cover:
+
+- **Anyone using your PC can see a note while you have it unlocked.**
+- **When you lock an existing note, its old unencrypted file is deleted.** Deleted files can sometimes be brought back with recovery tools, especially on older hard drives. For anything really sensitive, lock a new, empty note and type it in there.
 
 ## Updates
 
