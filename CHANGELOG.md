@@ -2,6 +2,12 @@
 
 Each release's notes on GitHub come from its section here.
 
+## 1.6.1
+
+- **Starts much sooner after you sign in.** Windows deliberately holds back "start with Windows" apps until sign-in settles, which can take a minute or more. LiteWall now starts from a sign-in task instead, which runs straight away. (On PCs where that isn't allowed, it falls back to the old way.)
+- **Your desktop looks right from the moment you sign in.** LiteWall sets a still from your video as your normal Windows wallpaper, so there's no plain wallpaper while it starts; the video then takes over on top. Turning the wallpaper off, exiting LiteWall or uninstalling puts your original wallpaper back. You can switch this off in Options.
+- Refreshing the wallpaper no longer overwrites different wallpapers on different monitors.
+
 ## 1.6.0
 
 - **A new library window.** Your videos now show as a dark gallery of preview pictures; click one to make it your wallpaper. The one playing is outlined in cyan, and hovering shows its name.

@@ -35,9 +35,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("LiteWall")]
 [assembly: System.Reflection.AssemblyProduct("LiteWall")]
-[assembly: System.Reflection.AssemblyVersion("1.6.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.6.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.6.0")]
+[assembly: System.Reflection.AssemblyVersion("1.6.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.6.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.6.1")]
 
 namespace LiteWall
 {
@@ -57,6 +57,14 @@ namespace LiteWall
 
             Native.MakeDpiAware();
 
+            // Used by the uninstaller: put the original wallpaper back and quit.
+            if (args.Any(a => string.Equals(a, "--restore-wallpaper", StringComparison.OrdinalIgnoreCase)))
+            {
+                var settings = Settings.Load();
+                new StartupStills(settings, a => a()).RestoreAll();
+                return;
+            }
+
             bool created;
             using (var mutex = new Mutex(true, "LiteWall_SingleInstance_v1", out created))
             {
@@ -68,7 +76,7 @@ namespace LiteWall
                 }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                LiteLog.Write("LiteWall " + Updater.VersionText + " starting from " + Application.ExecutablePath + " (" + (IntPtr.Size * 8) + "-bit, .NET " + Environment.Version + ")");
+                LiteLog.Write("LiteWall " + Updater.VersionText + " starting from " + Application.ExecutablePath + ", " + Autostart.SinceSignIn() + " (" + (IntPtr.Size * 8) + "-bit, .NET " + Environment.Version + ")");
                 Application.Run(new TrayApp(args));
                 LiteLog.Write("LiteWall closed normally.");
             }
@@ -103,6 +111,9 @@ namespace LiteWall
         // Updates
         public int NotePage = 0;               // id of the note page last shown
         public string LibrarySort = "name";    // name | name-desc | newest | oldest
+        public bool StartupStill = true;       // set a still of the video as the Windows wallpaper
+        public Dictionary<string, string> OriginalWallpapers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);   // monitor id -> wallpaper to put back
+        public int OriginalWallpaperPosition = -1;
         public bool AutoUpdate = true;
         public string UpdateRepo = "";         // "owner/LiteWall"; empty = the repository this build came from
         public string UpdateAttempt = "";      // version we last tried to install (checked on the next start)
@@ -149,6 +160,7 @@ namespace LiteWall
                     string v = line.Substring(eq + 1).Trim();
                     if (k.StartsWith("Video:", StringComparison.OrdinalIgnoreCase)) { s.Video[k.Substring(6)] = v; continue; }
                     if (k.StartsWith("Layout:", StringComparison.OrdinalIgnoreCase)) { s.Layout[k.Substring(7)] = v; continue; }
+                    if (k.StartsWith("OrigWall:", StringComparison.OrdinalIgnoreCase)) { s.OriginalWallpapers[k.Substring(9)] = v; continue; }
                     switch (k.ToLowerInvariant())
                     {
                         case "library":
@@ -173,6 +185,8 @@ namespace LiteWall
                         case "autoupdate": s.AutoUpdate = v == "1"; break;
                         case "notepage": int.TryParse(v, out s.NotePage); break;
                         case "librarysort": s.LibrarySort = v; break;
+                        case "startupstill": s.StartupStill = v == "1"; break;
+                        case "originalwallpaperposition": int.TryParse(v, out s.OriginalWallpaperPosition); break;
                         case "updaterepo": s.UpdateRepo = v; break;
                         case "updateattempt": s.UpdateAttempt = v; break;
                         case "updatefailed": s.UpdateFailed = v; break;
@@ -211,6 +225,9 @@ namespace LiteWall
                 sb.AppendLine("NotesOpacity=" + NotesOpacity);
                 sb.AppendLine("NotePage=" + NotePage);
                 sb.AppendLine("LibrarySort=" + LibrarySort);
+                sb.AppendLine("StartupStill=" + (StartupStill ? "1" : "0"));
+                sb.AppendLine("OriginalWallpaperPosition=" + OriginalWallpaperPosition);
+                foreach (var kv in OriginalWallpapers) sb.AppendLine("OrigWall:" + kv.Key + "=" + kv.Value);
                 sb.AppendLine("AutoUpdate=" + (AutoUpdate ? "1" : "0"));
                 sb.AppendLine("# UpdateRepo: leave empty to use the GitHub repository this version was built from.");
                 sb.AppendLine("UpdateRepo=" + UpdateRepo);
@@ -301,11 +318,342 @@ namespace LiteWall
         {
             try
             {
+                // Re-apply each monitor's own wallpaper, so different pictures per monitor are kept.
+                var dw = WinWallpaper.Open();
+                foreach (var m in WinWallpaper.Monitors(dw))
+                {
+                    string w = dw.GetWallpaper(m.Item1);
+                    if (!string.IsNullOrEmpty(w) && File.Exists(w)) dw.SetWallpaper(m.Item1, w);
+                }
+                return;
+            }
+            catch { }
+            try
+            {
                 var sb = new StringBuilder(1024);
                 Native.SystemParametersInfo(Native.SPI_GETDESKWALLPAPER, (uint)sb.Capacity, sb, 0);
                 Native.SystemParametersInfo(Native.SPI_SETDESKWALLPAPER, 0, sb.ToString(), Native.SPIF_SENDCHANGE);
             }
             catch { }
+        }
+    }
+
+    // ------------------------------------------------------------------ start with Windows
+    //
+    // Windows holds back programs in the Run key until it thinks sign-in has settled, which can be
+    // a minute or more. A scheduled task with a logon trigger starts straight away instead, so we
+    // use one when Windows allows it (some work PCs don't) and fall back to the Run key otherwise.
+    static class Autostart
+    {
+        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        public static string TaskName { get { return "LiteWall - " + Environment.UserName; } }
+        static bool? cached;
+        public static string Method = "none";   // task | run | none (for the log)
+
+        public static bool IsEnabled
+        {
+            get
+            {
+                if (cached == null) cached = RunKeyExists() || TaskExists();
+                return cached.Value;
+            }
+        }
+
+        public static void Enable(string exe)
+        {
+            if (TryCreateTask(exe))
+            {
+                DeleteRunKey();
+                Method = "task";
+            }
+            else
+            {
+                WriteRunKey(exe);
+                Method = "run";
+            }
+            cached = true;
+        }
+
+        public static void Disable()
+        {
+            if (TaskExists()) Schtasks("/delete /tn \"" + TaskName + "\" /f");
+            DeleteRunKey();
+            Method = "none";
+            cached = false;
+        }
+
+        static bool RunKeyExists()
+        {
+            try { using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("LiteWall") != null; }
+            catch { return false; }
+        }
+
+        static void WriteRunKey(string exe)
+        {
+            try { using (var k = Registry.CurrentUser.CreateSubKey(RunKey)) k.SetValue("LiteWall", "\"" + exe + "\""); } catch { }
+        }
+
+        static void DeleteRunKey()
+        {
+            try { using (var k = Registry.CurrentUser.CreateSubKey(RunKey)) k.DeleteValue("LiteWall", false); } catch { }
+        }
+
+        static bool TaskExists() { return Schtasks("/query /tn \"" + TaskName + "\"") == 0; }
+
+        static bool TryCreateTask(string exe)
+        {
+            string user = System.Security.Principal.WindowsIdentity.GetCurrent().Name;
+            string xml =
+                "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
+                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
+                "  <RegistrationInfo><Description>Starts LiteWall as soon as you sign in.</Description></RegistrationInfo>\r\n" +
+                "  <Triggers>\r\n" +
+                "    <LogonTrigger><Enabled>true</Enabled><UserId>" + Esc(user) + "</UserId></LogonTrigger>\r\n" +
+                "  </Triggers>\r\n" +
+                "  <Principals>\r\n" +
+                "    <Principal id=\"Author\"><UserId>" + Esc(user) + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>\r\n" +
+                "  </Principals>\r\n" +
+                "  <Settings>\r\n" +
+                "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n" +
+                "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n" +
+                "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n" +
+                "    <AllowHardTerminate>true</AllowHardTerminate>\r\n" +
+                "    <StartWhenAvailable>false</StartWhenAvailable>\r\n" +
+                "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n" +
+                "    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n" +
+                "    <Enabled>true</Enabled>\r\n" +
+                "    <Hidden>false</Hidden>\r\n" +
+                "    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n" +
+                "    <WakeToRun>false</WakeToRun>\r\n" +
+                "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n" +
+                "    <Priority>5</Priority>\r\n" +   // normal priority (tasks default to below normal)
+                "  </Settings>\r\n" +
+                "  <Actions Context=\"Author\"><Exec><Command>\"" + Esc(exe) + "\"</Command></Exec></Actions>\r\n" +
+                "</Task>\r\n";
+            string file = Path.Combine(Path.GetTempPath(), "litewall-task.xml");
+            try
+            {
+                File.WriteAllText(file, xml, Encoding.Unicode);
+                int code = Schtasks("/create /tn \"" + TaskName + "\" /xml \"" + file + "\" /f");
+                if (code != 0) LiteLog.Write("Couldn't create the sign-in task (schtasks exit " + code + "); using the Run key instead.");
+                return code == 0;
+            }
+            catch (Exception ex) { LiteLog.Write("Couldn't create the sign-in task: " + ex.Message); return false; }
+            finally { try { File.Delete(file); } catch { } }
+        }
+
+        static string Esc(string s) { return System.Security.SecurityElement.Escape(s); }
+
+        static int Schtasks(string args)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo("schtasks.exe", args)
+                {
+                    UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardOutput = true, RedirectStandardError = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    p.StandardOutput.ReadToEnd();
+                    p.StandardError.ReadToEnd();
+                    if (!p.WaitForExit(15000)) { try { p.Kill(); } catch { } return -1; }
+                    return p.ExitCode;
+                }
+            }
+            catch { return -1; }
+        }
+
+        // How long after sign-in LiteWall started (time since Explorer started), for the log.
+        public static string SinceSignIn()
+        {
+            try
+            {
+                int session = Process.GetCurrentProcess().SessionId;
+                var starts = Process.GetProcessesByName("explorer").Where(p => p.SessionId == session)
+                    .Select(p => { try { return p.StartTime; } catch { return DateTime.MaxValue; } })
+                    .Where(t => t != DateTime.MaxValue).ToList();
+                if (starts.Count == 0) return "unknown";
+                return Math.Round((DateTime.Now - starts.Min()).TotalSeconds) + " s after sign-in";
+            }
+            catch { return "unknown"; }
+        }
+    }
+
+    // ------------------------------------------------------------------ Windows' own wallpaper (per monitor)
+    static class WinWallpaper
+    {
+        [ComImport, Guid("B92B56A9-8B55-4E14-9A89-0199BBB6F93B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        public interface IDesktopWallpaper
+        {
+            void SetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitorID, [MarshalAs(UnmanagedType.LPWStr)] string wallpaper);
+            [return: MarshalAs(UnmanagedType.LPWStr)] string GetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitorID);
+            [return: MarshalAs(UnmanagedType.LPWStr)] string GetMonitorDevicePathAt(uint monitorIndex);
+            uint GetMonitorDevicePathCount();
+            Native.RECT GetMonitorRECT([MarshalAs(UnmanagedType.LPWStr)] string monitorID);
+            void SetBackgroundColor(uint color);
+            uint GetBackgroundColor();
+            void SetPosition(int position);
+            int GetPosition();
+        }
+
+        [ComImport, Guid("C2CF3110-460E-4fc1-B9D0-8A1C0C9CC4BD")]
+        class DesktopWallpaperClass { }
+
+        public const int PositionFill = 4;
+
+        public static IDesktopWallpaper Open() { return (IDesktopWallpaper)new DesktopWallpaperClass(); }
+
+        // Every monitor Windows knows about: (id, rectangle).
+        public static List<Tuple<string, Rectangle>> Monitors(IDesktopWallpaper dw)
+        {
+            var list = new List<Tuple<string, Rectangle>>();
+            uint n = dw.GetMonitorDevicePathCount();
+            for (uint i = 0; i < n; i++)
+            {
+                try
+                {
+                    string id = dw.GetMonitorDevicePathAt(i);
+                    var r = dw.GetMonitorRECT(id);
+                    list.Add(Tuple.Create(id, Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom)));
+                }
+                catch { }   // e.g. a monitor that's attached but switched off
+            }
+            return list;
+        }
+    }
+
+    // A still picture of each video, set as the normal Windows wallpaper, so the desktop already looks
+    // right from the moment you sign in - before LiteWall has even started. The original wallpaper is
+    // remembered per monitor and put back when the video is turned off or LiteWall is exited.
+    class StartupStills
+    {
+        readonly Settings S;
+        readonly Action<Action> runOnUi;
+        int generation;
+
+        public StartupStills(Settings s, Action<Action> runOnUi) { S = s; this.runOnUi = runOnUi; }
+
+        static string Dir { get { return Path.Combine(Settings.Dir, "stills"); } }
+        static bool IsOurs(string path) { return !string.IsNullOrEmpty(path) && path.StartsWith(Dir, StringComparison.OrdinalIgnoreCase); }
+
+        // shown: (screen bounds, video) for every monitor that has a video playing.
+        public void Update(List<Tuple<Rectangle, string>> shown)
+        {
+            if (!S.StartupStill) { RestoreAll(); return; }
+            int gen = ++generation;
+            var wanted = shown.ToList();
+            var t = new Thread(delegate()
+            {
+                var made = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var w in wanted)
+                    if (!made.ContainsKey(w.Item2))
+                    {
+                        string still = Make(w.Item2, w.Item1.Size);
+                        if (still != null) made[w.Item2] = still;
+                    }
+                runOnUi(delegate { if (gen == generation) Apply(wanted, made); });
+            }) { IsBackground = true, Name = "LiteWall stills" };
+            t.SetApartmentState(ApartmentState.STA);   // the Windows shell needs this
+            t.Start();
+        }
+
+        static string Make(string video, Size screen)
+        {
+            try
+            {
+                Directory.CreateDirectory(Dir);
+                string key;
+                using (var sha = SHA1.Create())
+                    key = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(video.ToLowerInvariant() + "|" + File.GetLastWriteTimeUtc(video).Ticks)))
+                        .Replace("-", "").Substring(0, 16);
+                string file = Path.Combine(Dir, key + ".jpg");
+                if (File.Exists(file)) return file;
+                int w = Math.Min(2560, Math.Max(1280, screen.Width)), h = w * 9 / 16;
+                using (var b = ShellThumbs.Get(video, w, h))
+                {
+                    if (b == null) return null;
+                    var enc = System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == System.Drawing.Imaging.ImageFormat.Jpeg.Guid);
+                    using (var p = new System.Drawing.Imaging.EncoderParameters(1))
+                    {
+                        p.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 92L);
+                        b.Save(file + ".tmp", enc, p);
+                    }
+                }
+                File.Move(file + ".tmp", file);
+                return file;
+            }
+            catch (Exception ex) { LiteLog.Write("Couldn't make a still for " + Path.GetFileName(video) + ": " + ex.Message); return null; }
+        }
+
+        void Apply(List<Tuple<Rectangle, string>> shown, Dictionary<string, string> made)
+        {
+            try
+            {
+                var dw = WinWallpaper.Open();
+                bool changed = false;
+                foreach (var m in WinWallpaper.Monitors(dw))
+                {
+                    var match = shown.FirstOrDefault(s => s.Item1 == m.Item2);
+                    string current = "";
+                    try { current = dw.GetWallpaper(m.Item1) ?? ""; } catch { }
+                    if (match == null || !made.ContainsKey(match.Item2))
+                    {
+                        Restore(dw, m.Item1, current);   // no video on this monitor (any more)
+                        continue;
+                    }
+                    // Remember what was there before, unless it's one of our stills.
+                    if (!IsOurs(current)) S.OriginalWallpapers[m.Item1] = current;
+                    string still = made[match.Item2];
+                    if (!string.Equals(current, still, StringComparison.OrdinalIgnoreCase)) { dw.SetWallpaper(m.Item1, still); changed = true; }
+                }
+                if (S.OriginalWallpapers.Count > 0)
+                {
+                    if (S.OriginalWallpaperPosition < 0) S.OriginalWallpaperPosition = dw.GetPosition();
+                    if (dw.GetPosition() != WinWallpaper.PositionFill) dw.SetPosition(WinWallpaper.PositionFill);
+                }
+                S.Save();
+                if (changed) LiteLog.Write("Start-up still set as the Windows wallpaper.");
+            }
+            catch (Exception ex) { LiteLog.Write("Couldn't set the start-up still: " + ex.Message); }
+        }
+
+        void Restore(WinWallpaper.IDesktopWallpaper dw, string monitor, string current)
+        {
+            string original;
+            if (!S.OriginalWallpapers.TryGetValue(monitor, out original)) return;
+            try
+            {
+                if (IsOurs(current) && !string.IsNullOrEmpty(original) && File.Exists(original)) dw.SetWallpaper(monitor, original);
+            }
+            catch { }
+            S.OriginalWallpapers.Remove(monitor);
+            if (S.OriginalWallpapers.Count == 0 && S.OriginalWallpaperPosition >= 0)
+            {
+                try { dw.SetPosition(S.OriginalWallpaperPosition); } catch { }
+                S.OriginalWallpaperPosition = -1;
+            }
+        }
+
+        // Puts every monitor's own wallpaper back (turning the feature off, or exiting LiteWall).
+        public void RestoreAll()
+        {
+            generation++;
+            if (S.OriginalWallpapers.Count == 0) return;
+            try
+            {
+                var dw = WinWallpaper.Open();
+                foreach (var m in WinWallpaper.Monitors(dw))
+                {
+                    string current = "";
+                    try { current = dw.GetWallpaper(m.Item1) ?? ""; } catch { }
+                    Restore(dw, m.Item1, current);
+                }
+                // Monitors that aren't connected right now keep their record for next time.
+                S.Save();
+                LiteLog.Write("Original wallpaper put back.");
+            }
+            catch (Exception ex) { LiteLog.Write("Couldn't put the original wallpaper back: " + ex.Message); }
         }
     }
 
@@ -2277,7 +2625,7 @@ namespace LiteWall
                 app.SaveEverything();   // notes saved (and locked ones encrypted) before anything is replaced
                 var psi = new ProcessStartInfo(pendingInstaller, "/S /D=" + dir) { UseShellExecute = false };
                 Process.Start(psi);
-                app.ExitApp();
+                app.ExitApp(true);   // keep the start-up still while the update installs
             }
             catch (Exception ex) { LiteLog.Write("Update install failed to start: " + ex.Message); }
         }
@@ -2326,6 +2674,7 @@ namespace LiteWall
         LibraryForm library;
         public Widgets Widgets;
         public Updater Updates;
+        public StartupStills Stills;
         readonly Control invoker;          // lets background work hop back onto the UI thread
         Action balloonAction;
 
@@ -2337,8 +2686,7 @@ namespace LiteWall
             invoker.CreateControl();
             var h = invoker.Handle;
             Mf.Startup();
-            // If "Start with Windows" is on, point it at this copy (e.g. after moving to the installed version).
-            if (StartWithWindows) StartWithWindows = true;
+            Stills = new StartupStills(S, RunOnUi);
             ScanLibraryFolder();
 
             // Opening a video file with LiteWall sets it on all monitors.
@@ -2380,6 +2728,21 @@ namespace LiteWall
 
             Updates = new Updater(this);
             Updates.Start();
+
+            // A little after start: if "Start with Windows" is on, (re)point it at this copy and move it from
+            // the slow Run key to the faster sign-in task where Windows allows that.
+            string exe = Application.ExecutablePath;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                Thread.Sleep(20000);
+                try
+                {
+                    if (!Autostart.IsEnabled) return;
+                    Autostart.Enable(exe);
+                    LiteLog.Write("Start with Windows: " + (Autostart.Method == "task" ? "sign-in task (starts straight away)" : "Run key (Windows may delay it)"));
+                }
+                catch { }
+            });
 
             bool anyVideo = S.Video.Values.Any(v => v != "off");
             if (!anyVideo) ShowLibrary();
@@ -2451,7 +2814,7 @@ namespace LiteWall
                 string v = S.VideoFor(sc.DeviceName);
                 if (v != null && File.Exists(v)) wanted.Add(Tuple.Create(sc, v));
             }
-            if (wanted.Count == 0) { Desktop.RefreshWallpaper(); UpdateTrayText(); return; }
+            if (wanted.Count == 0) { Stills.Update(new List<Tuple<Rectangle, string>>()); Desktop.RefreshWallpaper(); UpdateTrayText(); return; }
 
             var desk = Desktop.Find(S.DesktopMode);
             if (desk == null)
@@ -2468,6 +2831,7 @@ namespace LiteWall
                 var p = new Player(w.Item1.DeviceName, w.Item1.Bounds, w.Item2);
                 if (p.Start(S, desk, PlaybackFor(w.Item2))) players.Add(p);
             }
+            RefreshStills();
             UpdateTrayText();
             Watch();
         }
@@ -2552,6 +2916,12 @@ namespace LiteWall
         }
 
         public bool IsPaused { get { return manualPause; } }
+
+        public void RefreshStills()
+        {
+            if (Stills == null) return;
+            Stills.Update(players.Select(p => Tuple.Create(p.Bounds, p.VideoPath)).ToList());
+        }
 
         public void SetVideoSettings(string path, VideoSettings v)
         {
@@ -2643,22 +3013,11 @@ namespace LiteWall
 
         public static bool StartWithWindows
         {
-            get
-            {
-                try { using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("LiteWall") != null; }
-                catch { return false; }
-            }
+            get { return Autostart.IsEnabled; }
             set
             {
-                try
-                {
-                    using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
-                    {
-                        if (value) k.SetValue("LiteWall", "\"" + Application.ExecutablePath + "\"");
-                        else k.DeleteValue("LiteWall", false);
-                    }
-                }
-                catch { }
+                if (value) Autostart.Enable(Application.ExecutablePath); else Autostart.Disable();
+                LiteLog.Write("Start with Windows: " + (value ? (Autostart.Method == "task" ? "on (sign-in task)" : "on (Run key)") : "off"));
             }
         }
 
@@ -2728,7 +3087,9 @@ namespace LiteWall
             try { S.Save(); } catch { }
         }
 
-        public void ExitApp()
+        public void ExitApp() { ExitApp(false); }
+
+        public void ExitApp(bool forUpdate)
         {
             watchTimer.Stop();
             rebuildTimer.Stop();
@@ -2739,6 +3100,7 @@ namespace LiteWall
             if (Widgets != null) Widgets.Dispose();
             StopAll();
             Mf.Shutdown();
+            if (!forUpdate && Stills != null) Stills.RestoreAll();
             Desktop.RefreshWallpaper();
             tray.Visible = false;
             tray.Dispose();
@@ -3519,6 +3881,12 @@ namespace LiteWall
 
             Header("General");
             Check("Start with Windows", TrayApp.StartWithWindows, v => { TrayApp.StartWithWindows = v; });
+            Check("Show a still of the video while LiteWall starts", app.S.StartupStill, v =>
+            {
+                app.S.StartupStill = v;
+                app.S.Save();
+                if (v) app.RefreshStills(); else app.Stills.RestoreAll();
+            });
             Check("Check for updates automatically", app.S.AutoUpdate, v => { app.S.AutoUpdate = v; app.S.Save(); });
             Info("LiteWall " + Updater.VersionText + (app.Updates != null && app.Updates.Configured ? "  \u00B7  updates from " + app.Updates.Repo : ""));
             ButtonRow(new DarkButton("Check for updates"), delegate { app.Updates.Check(true); }, null, null);

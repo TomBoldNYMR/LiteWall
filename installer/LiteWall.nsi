@@ -108,6 +108,10 @@ SectionEnd
 Section "Uninstall"
   nsExec::Exec 'taskkill /im LiteWall.exe /f'
   Sleep 500
+  ; Put back the wallpaper LiteWall replaced with a still of the video, and remove the sign-in task.
+  ExecWait '"$INSTDIR\LiteWall.exe" --restore-wallpaper'
+  ReadEnvStr $1 USERNAME
+  nsExec::Exec 'schtasks /delete /tn "LiteWall - $1" /f'
   Delete "$INSTDIR\LiteWall.exe"
   Delete "$INSTDIR\LiteWall.ico"
   Delete "$INSTDIR\uninstall.exe"

@@ -106,6 +106,12 @@ A notification appears when an update is ready; click it to install straight awa
 
 That's all. GitHub Actions (`.github/workflows/release.yml`) sees the new version number, compiles `LiteWall.exe` on Windows, builds the setup `.exe`, and publishes the release with `latest.json`. Every installed copy picks it up within a few hours. Pushes that keep the same version number don't publish anything. **Run workflow** on the Actions tab rebuilds the current version if you ever need to.
 
+## Starting with Windows
+
+Tick **Start with Windows** (tray menu or Options). LiteWall then starts from a **sign-in task**, which runs as soon as you sign in. The usual "start with Windows" list is something Windows deliberately delays, sometimes by a minute or more, while sign-in settles. If your PC doesn't allow LiteWall to create the task (some work PCs don't), it uses the usual list instead.
+
+While it starts, your desktop already shows a **still from your video**: LiteWall sets that picture as your normal Windows wallpaper, and the video takes over on top once it's running. Your original wallpaper comes back when you turn the video wallpaper off, exit LiteWall or uninstall it. To switch this off, untick **Show a still of the video while LiteWall starts** in Options.
+
 ## Getting the lowest memory use
 
 - **Re-encode videos to your screen's resolution.** A 4K video on a 1080p screen wastes memory and power. You can shrink one with HandBrake, or with `ffmpeg`:
