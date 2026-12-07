@@ -35,9 +35,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("LiteWall")]
 [assembly: System.Reflection.AssemblyProduct("LiteWall")]
-[assembly: System.Reflection.AssemblyVersion("1.5.3.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.3.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.5.3")]
+[assembly: System.Reflection.AssemblyVersion("1.5.4.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.4.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.5.4")]
 
 namespace LiteWall
 {
@@ -1992,6 +1992,9 @@ namespace LiteWall
         readonly System.Windows.Forms.Timer timer;
         DateTime nextCheck;
         string pendingInstaller;   // the downloaded setup .exe
+        string pendingNotes;       // "what's new" for it, from latest.json
+        bool askWhenFree;          // show the update question once no game/video is fullscreen
+        bool asking;               // the question is on screen
         Version pendingVersion;
         volatile bool checking;
 
@@ -2056,7 +2059,7 @@ namespace LiteWall
                 app.S.UpdateFailed = "";
                 app.S.Save();
                 string repo = Repo;
-                app.Notify("LiteWall updated to " + VersionText, "Click to see what's new.",
+                app.Notify("LiteWall " + VersionText + " installed successfully", "Click to see what's new.",
                     repo == null ? (Action)null : delegate { OpenPage("https://github.com/" + repo + "/releases/tag/v" + VersionText); });
             }
             else
@@ -2103,11 +2106,10 @@ namespace LiteWall
 
         void Tick()
         {
-            // Install a downloaded update once you've been away for 2 minutes (and no game/video is fullscreen).
-            if (pendingInstaller != null && app.S.AutoUpdate && !RecentlyFailed(pendingVersion)
-                && Native.IdleSeconds() >= 120 && !app.ForegroundIsFullscreen())
+            // An update is ready but a game or fullscreen video was in front: ask once it isn't.
+            if (askWhenFree && pendingInstaller != null && !asking && !app.ForegroundIsFullscreen())
             {
-                Install();
+                AskToInstall(false);
                 return;
             }
             if (DateTime.Now >= nextCheck)
@@ -2122,7 +2124,7 @@ namespace LiteWall
             if (checking) return;
             if (pendingInstaller != null && File.Exists(pendingInstaller))
             {
-                if (userAsked) AskToInstall();
+                if (userAsked) AskToInstall(true);
                 return;
             }
             string repo = Repo;
@@ -2136,7 +2138,7 @@ namespace LiteWall
             checking = true;
             ThreadPool.QueueUserWorkItem(delegate
             {
-                string error = null, installer = null;
+                string error = null, installer = null, notes = null;
                 Version ver = null;
                 try
                 {
@@ -2146,6 +2148,7 @@ namespace LiteWall
                         wc.Headers[HttpRequestHeader.UserAgent] = "LiteWall/" + VersionText;
                         string json = wc.DownloadString("https://github.com/" + repo + "/releases/latest/download/latest.json");
                         string vs = Field(json, "version"), url = Field(json, "installer"), sha = Field(json, "sha256");
+                        notes = JsonText(json, "notes");
                         if (vs == null || url == null || sha == null) throw new Exception("latest.json is missing a field");
                         ver = Norm(new Version(vs.TrimStart('v', 'V')));
                         if (ver > Norm(Current))
@@ -2180,8 +2183,10 @@ namespace LiteWall
                     {
                         pendingInstaller = installer;
                         pendingVersion = ver;
+                        pendingNotes = notes;
                         LiteLog.Write("Update " + ver + " downloaded and verified.");
-                        AskToInstall();
+                        // An automatic check doesn't re-ask about a version that failed to install today.
+                        if (userAsked || !RecentlyFailed(ver)) AskToInstall(userAsked);
                     }
                     else if (userAsked && error != null) app.Notify("Couldn't check for updates", error, null);
                     else if (userAsked) app.Notify("LiteWall is up to date", "You have version " + VersionText + ".", null);
@@ -2189,10 +2194,47 @@ namespace LiteWall
             });
         }
 
-        void AskToInstall()
+        // "LiteWall x.y.z is available - install it now?" Yes installs straight away; No waits until
+        // LiteWall next starts (or you check for updates yourself).
+        void AskToInstall(bool userAsked)
         {
-            string when = app.S.AutoUpdate ? "It installs by itself next time you step away from the PC. " : "";
-            app.Notify("LiteWall " + pendingVersion + " is ready", when + "Click here to install it now.", Install);
+            if (pendingInstaller == null || asking) return;
+            if (!userAsked && app.ForegroundIsFullscreen()) { askWhenFree = true; return; }   // don't pop up over a game
+            askWhenFree = false;
+            asking = true;
+            try
+            {
+                var msg = new StringBuilder();
+                msg.Append("LiteWall " + pendingVersion + " is available. You have " + VersionText + ".");
+                string notes = TidyNotes(pendingNotes);
+                if (notes.Length > 0) msg.Append("\n\nWhat's new:\n" + notes);
+                msg.Append("\n\nInstall it now? LiteWall closes for a few seconds and reopens. Your notes and settings are kept.");
+                var answer = app.AskOnTop(msg.ToString(), "LiteWall update", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                if (answer == DialogResult.Yes) Install();
+                else LiteLog.Write("Update " + pendingVersion + " postponed.");
+            }
+            finally { asking = false; }
+        }
+
+        // Turns the release notes into plain text for the question box.
+        static string TidyNotes(string notes)
+        {
+            if (string.IsNullOrEmpty(notes)) return "";
+            var lines = notes.Replace("\r", "").Split('\n')
+                .Select(l => l.Trim())
+                .Where(l => l.Length > 0)
+                .Select(l => (l.StartsWith("- ") ? "\u2022 " + l.Substring(2) : l).Replace("**", "").Replace("`", ""))
+                .ToList();
+            string text = string.Join("\n", lines);
+            return text.Length > 700 ? text.Substring(0, 700).TrimEnd() + "\u2026" : text;
+        }
+
+        // A JSON string value, with its escapes (\n, \", \uXXXX) turned back into text.
+        static string JsonText(string json, string name)
+        {
+            var m = Regex.Match(json, "\"" + Regex.Escape(name) + @"""\s*:\s*""((?:\\.|[^""\\])*)""");
+            if (!m.Success) return null;
+            try { return Regex.Unescape(m.Groups[1].Value); } catch { return null; }
         }
 
         public void Install()
@@ -2494,6 +2536,21 @@ namespace LiteWall
             try { if (invoker.IsHandleCreated) invoker.BeginInvoke(a); } catch { }
         }
 
+        // A Yes/No (or OK) box that appears in front of whatever you're doing.
+        public DialogResult AskOnTop(string text, string title, MessageBoxButtons buttons, MessageBoxIcon icon)
+        {
+            using (var owner = new Form
+            {
+                TopMost = true, ShowInTaskbar = false, FormBorderStyle = FormBorderStyle.None,
+                StartPosition = FormStartPosition.Manual, Location = new Point(-32000, -32000), Size = new Size(1, 1)
+            })
+            {
+                owner.Show();
+                owner.Activate();
+                return MessageBox.Show(owner, text, title, buttons, icon);
+            }
+        }
+
         // Tray balloon. 'onClick' runs if the person clicks it.
         public void Notify(string title, string text, Action onClick)
         {
@@ -2793,7 +2850,7 @@ namespace LiteWall
 
             side.Controls.Add(Header("Updates"));
             side.Controls.Add(new Label { Text = "Version " + Updater.VersionText + (app.Updates != null && app.Updates.Configured ? "  \u00B7  from " + app.Updates.Repo : ""), AutoSize = true, MaximumSize = new Size(205, 0) });
-            side.Controls.Add(Check("Install updates automatically", app.S.AutoUpdate, v => { app.S.AutoUpdate = v; app.S.Save(); }));
+            side.Controls.Add(Check("Check for updates automatically", app.S.AutoUpdate, v => { app.S.AutoUpdate = v; app.S.Save(); }));
             side.Controls.Add(MakeButton("Check for updates", delegate { app.Updates.Check(true); }));
 
             Controls.Add(listHolder);

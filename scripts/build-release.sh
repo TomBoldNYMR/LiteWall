@@ -40,7 +40,9 @@ fi
 
 # Never publish an exe that doesn't know where to look for updates.
 if [ -n "$REPO" ]; then
-  if ! strings -el build/LiteWall.exe | grep -qF "$REPO"; then
+  # (Write the strings to a file first: "strings | grep -q" can trip pipefail when grep stops early.)
+  strings -el build/LiteWall.exe > build/strings.txt
+  if ! grep -qF "$REPO" build/strings.txt; then
     echo "ERROR: build/LiteWall.exe doesn't contain '$REPO', so its auto-updater would be off. Not publishing." >&2
     exit 1
   fi
@@ -58,12 +60,20 @@ if [ -n "$REPO" ]; then
 else
   URL=""
 fi
-cat > dist/latest.json <<JSON
-{
-  "version": "$VERSION",
-  "installer": "$URL",
-  "sha256": "$SHA"
-}
-JSON
+# latest.json, including this version's notes from CHANGELOG.md for the "update available" box.
+python3 - "$VERSION" "$URL" "$SHA" > dist/latest.json <<'PY'
+import json, sys
+version, url, sha = sys.argv[1:4]
+notes, take = [], False
+with open("CHANGELOG.md", encoding="utf-8") as f:
+    for line in f:
+        if line.startswith("## "):
+            take = line.strip() == "## " + version
+            continue
+        if take:
+            notes.append(line.rstrip("\n"))
+print(json.dumps({"version": version, "installer": url, "sha256": sha, "notes": "\n".join(notes).strip()},
+                 indent=2, ensure_ascii=True))
+PY
 
 echo "Built dist/$SETUP (sha256 $SHA)"

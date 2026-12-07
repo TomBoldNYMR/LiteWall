@@ -2,6 +2,12 @@
 
 Each release's notes on GitHub come from its section here.
 
+## 1.5.4
+
+- **Updates now ask first with a Yes/No box** showing what's new, instead of a notification you had to click. Yes installs straight away; No asks again next time LiteWall starts.
+- The question waits while a game or fullscreen video is in front.
+- After an update, a notification confirms it installed successfully.
+
 ## 1.5.3
 
 - **Updates work even if LiteWall was installed in a protected folder** such as C:\Program Files. Those folders need administrator rights to change, so a silent update can't replace LiteWall there. LiteWall now moves itself to your personal programs folder (`%LOCALAPPDATA%\Programs\LiteWall`) instead.
