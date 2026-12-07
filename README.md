@@ -35,9 +35,10 @@ Either way, the first time it opens, drag your MP4s into the library window or c
 - **Tray icon** (near the clock; it may be under the `^` arrow):
   - Double-click it to open the library.
   - Right-click it for: Set on all monitors, Pause/Resume, Sound, Turn off wallpaper, Start with Windows, Reattach to desktop, and Exit.
-- **Library window:**
-  - Double-click a video to put it on every monitor.
-  - To show a different video on each monitor, pick a monitor under "Show selected video on" and click **Apply**.
+- **Library window** (double-click the tray icon): a gallery of preview pictures of your videos.
+  - Click a video to make it your wallpaper. The bottom bar chooses which monitor that applies to, plus fit, sound, Stop and Pause.
+  - Search, sort, pick a **Random** one, or open **Options** for everything else.
+  - **Right-click a video** to set it on one monitor, show it in its folder, remove it, or **Edit settings**: a name of its own, fit, crop focus, playback speed (0.25x to 2x), sound and volume. Videos with their own settings show a small ⚙ badge.
 - **Library folder:** any videos you drop into `Videos\LiteWall` show up in the library automatically. Reach it from **Open library folder**.
 - **Fit mode:** Fill (crops the edges so there are no black bars), Fit (black bars), or Stretch.
 - **Exit** puts your normal wallpaper back.

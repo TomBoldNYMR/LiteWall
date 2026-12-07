@@ -35,9 +35,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("LiteWall")]
 [assembly: System.Reflection.AssemblyProduct("LiteWall")]
-[assembly: System.Reflection.AssemblyVersion("1.5.4.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.4.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.5.4")]
+[assembly: System.Reflection.AssemblyVersion("1.6.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.6.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.6.0")]
 
 namespace LiteWall
 {
@@ -102,6 +102,7 @@ namespace LiteWall
         public Dictionary<string, string> Layout = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         // Updates
         public int NotePage = 0;               // id of the note page last shown
+        public string LibrarySort = "name";    // name | name-desc | newest | oldest
         public bool AutoUpdate = true;
         public string UpdateRepo = "";         // "owner/LiteWall"; empty = the repository this build came from
         public string UpdateAttempt = "";      // version we last tried to install (checked on the next start)
@@ -171,6 +172,7 @@ namespace LiteWall
                         case "listpos": if (v.Length > 0 && !s.Layout.ContainsKey("list")) s.Layout["list"] = v; break;
                         case "autoupdate": s.AutoUpdate = v == "1"; break;
                         case "notepage": int.TryParse(v, out s.NotePage); break;
+                        case "librarysort": s.LibrarySort = v; break;
                         case "updaterepo": s.UpdateRepo = v; break;
                         case "updateattempt": s.UpdateAttempt = v; break;
                         case "updatefailed": s.UpdateFailed = v; break;
@@ -208,6 +210,7 @@ namespace LiteWall
                 sb.AppendLine("NotesAutoHide=" + (NotesAutoHide ? "1" : "0"));
                 sb.AppendLine("NotesOpacity=" + NotesOpacity);
                 sb.AppendLine("NotePage=" + NotePage);
+                sb.AppendLine("LibrarySort=" + LibrarySort);
                 sb.AppendLine("AutoUpdate=" + (AutoUpdate ? "1" : "0"));
                 sb.AppendLine("# UpdateRepo: leave empty to use the GitHub repository this version was built from.");
                 sb.AppendLine("UpdateRepo=" + UpdateRepo);
@@ -345,7 +348,7 @@ namespace LiteWall
             Device = device; Bounds = bounds; VideoPath = video;
         }
 
-        public bool Start(Settings s, DesktopInfo d)
+        public bool Start(Settings s, DesktopInfo d, PlaybackOptions o)
         {
             host = new HostForm();
             host.Show();
@@ -374,7 +377,7 @@ namespace LiteWall
 
             try
             {
-                mf = new MfPlayer(host, VideoPath, s);
+                mf = new MfPlayer(host, VideoPath, o);
                 return true;
             }
             catch (Exception ex)
@@ -421,14 +424,18 @@ namespace LiteWall
         public volatile bool Faulted;
 
         readonly string url;
+        readonly string anchor;   // which part of the video stays in view when Fill crops
+        readonly float rate;      // playback speed
 
-        public MfPlayer(Form host, string url, Settings s)
+        public MfPlayer(Form host, string url, PlaybackOptions o)
         {
             this.host = host;
             this.url = url;
-            scale = s.Scale;
-            vol = Math.Max(0, Math.Min(100, s.Volume)) / 100f;
-            mute = !s.Sound;
+            scale = o.Scale;
+            anchor = o.Anchor ?? "center";
+            rate = o.Rate <= 0 ? 1f : o.Rate;
+            vol = Math.Max(0, Math.Min(100, o.Volume)) / 100f;
+            mute = o.Mute;
 
             cb = new Mf.Callback(OnEvent);
             Mf.Check(Mf.MFPCreateMediaPlayer(null, false, 0, cb, host.Handle, out player), "MFPCreateMediaPlayer");
@@ -464,12 +471,14 @@ namespace LiteWall
                     ApplyScale();
                     ready = true;
                     player.Play();
+                    if (Math.Abs(rate - 1f) > 0.001f) player.SetRate(rate);
                     if (wantPause) player.Pause();
                 }
                 else // PLAYBACK_ENDED -> loop
                 {
                     if (!loggedLoop) { loggedLoop = true; LiteLog.Write("Video reached its end, looping."); }
                     player.Play();
+                    if (Math.Abs(rate - 1f) > 0.001f) player.SetRate(rate);
                     if (wantPause) player.Pause();
                 }
             }
@@ -493,8 +502,20 @@ namespace LiteWall
                         var b = host.ClientSize;
                         double sAR = b.Height > 0 ? (double)b.Width / b.Height : vAR;
                         var r = full;
-                        if (vAR > sAR) { float f = (float)(sAR / vAR); r.left = (1 - f) / 2; r.right = 1 - r.left; }
-                        else if (vAR < sAR) { float f = (float)(vAR / sAR); r.top = (1 - f) / 2; r.bottom = 1 - r.top; }
+                        if (vAR > sAR)
+                        {
+                            // Wider than the screen: crop the sides, keeping the chosen side in view.
+                            float f = (float)(sAR / vAR);
+                            r.left = anchor == "left" ? 0 : anchor == "right" ? 1 - f : (1 - f) / 2;
+                            r.right = r.left + f;
+                        }
+                        else if (vAR < sAR)
+                        {
+                            // Taller than the screen: crop top and bottom.
+                            float f = (float)(vAR / sAR);
+                            r.top = anchor == "top" ? 0 : anchor == "bottom" ? 1 - f : (1 - f) / 2;
+                            r.bottom = r.top + f;
+                        }
                         player.SetVideoSourceRect(ref r);
                         player.SetAspectRatioMode(Mf.AR_NONE);
                     }
@@ -2327,7 +2348,8 @@ namespace LiteWall
             tray = new NotifyIcon();
             tray.Icon = MakeIcon();
             tray.Text = "LiteWall";
-            tray.ContextMenuStrip = new ContextMenuStrip();
+            tray.ContextMenuStrip = Dark.Menu();
+            tray.ContextMenuStrip.ShowImageMargin = true;
             tray.ContextMenuStrip.Opening += delegate { BuildMenu(); };
             tray.DoubleClick += delegate { ShowLibrary(); };
             tray.BalloonTipClicked += delegate { var a = balloonAction; balloonAction = null; if (a != null) a(); };
@@ -2393,6 +2415,7 @@ namespace LiteWall
 
         public void RemoveFromLibrary(string path)
         {
+            VideoSettingsStore.Remove(path);
             S.Library.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
             foreach (var k in S.Video.Keys.ToList())
                 if (string.Equals(S.Video[k], path, StringComparison.OrdinalIgnoreCase)) S.Video.Remove(k);
@@ -2443,7 +2466,7 @@ namespace LiteWall
             foreach (var w in wanted)
             {
                 var p = new Player(w.Item1.DeviceName, w.Item1.Bounds, w.Item2);
-                if (p.Start(S, desk)) players.Add(p);
+                if (p.Start(S, desk, PlaybackFor(w.Item2))) players.Add(p);
             }
             UpdateTrayText();
             Watch();
@@ -2507,21 +2530,51 @@ namespace LiteWall
 
         public void TogglePause() { manualPause = !manualPause; Watch(); UpdateTrayText(); }
 
+        // A video's own settings win over the global ones.
+        public PlaybackOptions PlaybackFor(string path)
+        {
+            var v = VideoSettingsStore.Get(path);
+            bool sound = v.Sound ?? S.Sound;
+            return new PlaybackOptions
+            {
+                Scale = v.Scale ?? S.Scale,
+                Anchor = v.Anchor ?? "center",
+                Mute = !sound,
+                Volume = v.Sound == true ? v.Volume : S.Volume,
+                Rate = (float)v.Speed
+            };
+        }
+
+        public string DisplayName(string path)
+        {
+            var v = VideoSettingsStore.Get(path);
+            return !string.IsNullOrEmpty(v.Name) ? v.Name : Path.GetFileNameWithoutExtension(path);
+        }
+
+        public bool IsPaused { get { return manualPause; } }
+
+        public void SetVideoSettings(string path, VideoSettings v)
+        {
+            VideoSettingsStore.Set(path, v);
+            // Restart anything showing this video so speed/crop/sound take effect.
+            if (players.Any(p => string.Equals(p.VideoPath, path, StringComparison.OrdinalIgnoreCase))) Rebuild();
+        }
+
         public void ApplySound()
         {
-            foreach (var p in players) p.SetSound(S.Sound, S.Volume);
+            foreach (var p in players) { var o = PlaybackFor(p.VideoPath); p.SetSound(!o.Mute, o.Volume); }
             S.Save();
         }
 
         public void ApplyVolume()
         {
-            foreach (var p in players) p.SetVolume(S.Volume);
+            foreach (var p in players) p.SetVolume(PlaybackFor(p.VideoPath).Volume);
             S.Save();
         }
 
         public void ApplyScale()
         {
-            foreach (var p in players) p.SetScale(S.Scale);
+            foreach (var p in players) p.SetScale(PlaybackFor(p.VideoPath).Scale);
             S.Save();
         }
 
@@ -2624,7 +2677,7 @@ namespace LiteWall
             foreach (var v in S.Library)
             {
                 string path = v;
-                var it = new ToolStripMenuItem(Path.GetFileName(v), null, delegate { SetVideo("*", path); });
+                var it = new ToolStripMenuItem(DisplayName(v), null, delegate { SetVideo("*", path); });
                 it.Checked = players.Any(p => string.Equals(p.VideoPath, path, StringComparison.OrdinalIgnoreCase));
                 quick.DropDownItems.Add(it);
             }
@@ -2725,188 +2778,1053 @@ namespace LiteWall
         }
     }
 
-    // ------------------------------------------------------------------ library / settings window
+    // ------------------------------------------------------------------ dark theme pieces for the library
+    static class Dark
+    {
+        public static readonly Color Bg = Color.FromArgb(22, 25, 34);         // window
+        public static readonly Color Panel = Color.FromArgb(29, 33, 44);      // menus, bars
+        public static readonly Color Button = Color.FromArgb(38, 43, 56);
+        public static readonly Color Hover = Color.FromArgb(52, 58, 75);
+        public static readonly Color Pressed = Color.FromArgb(64, 72, 92);
+        public static readonly Color Tile = Color.FromArgb(32, 36, 48);
+        public static readonly Color Border = Color.FromArgb(56, 62, 80);
+        public static readonly Color Ink = Color.FromArgb(226, 230, 240);
+        public static readonly Color Dim = Color.FromArgb(140, 147, 168);
+        public static readonly Color Accent = Color.FromArgb(80, 200, 255);
+
+        public static GraphicsPath Rounded(Rectangle r, int radius)
+        {
+            var p = new GraphicsPath();
+            int d = Math.Max(1, Math.Min(radius * 2, Math.Min(r.Width, r.Height)));
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        // Dark title bar + dark scrollbars where Windows supports them.
+        public static void StyleWindow(Form f)
+        {
+            f.BackColor = Bg;
+            f.ForeColor = Ink;
+            f.HandleCreated += delegate { Native.StyleDarkTitle(f.Handle); };
+        }
+
+        public static void DarkScrollbars(Control c)
+        {
+            c.HandleCreated += delegate { Native.UseDarkScrollbars(c.Handle); };
+        }
+
+        public static ContextMenuStrip Menu()
+        {
+            var m = new ContextMenuStrip { Renderer = new DarkRenderer(), ShowImageMargin = false, BackColor = Panel, ForeColor = Ink };
+            m.Font = new Font("Segoe UI", 9.5f);
+            return m;
+        }
+
+        public static ToolStripMenuItem Item(string text, EventHandler click)
+        {
+            return new ToolStripMenuItem(text, null, click) { ForeColor = Ink };
+        }
+
+        class DarkColors : ProfessionalColorTable
+        {
+            public override Color MenuItemSelected { get { return Hover; } }
+            public override Color MenuItemSelectedGradientBegin { get { return Hover; } }
+            public override Color MenuItemSelectedGradientEnd { get { return Hover; } }
+            public override Color MenuItemPressedGradientBegin { get { return Pressed; } }
+            public override Color MenuItemPressedGradientEnd { get { return Pressed; } }
+            public override Color MenuItemBorder { get { return Hover; } }
+            public override Color MenuBorder { get { return Border; } }
+            public override Color ToolStripDropDownBackground { get { return Panel; } }
+            public override Color ImageMarginGradientBegin { get { return Panel; } }
+            public override Color ImageMarginGradientMiddle { get { return Panel; } }
+            public override Color ImageMarginGradientEnd { get { return Panel; } }
+            public override Color SeparatorDark { get { return Border; } }
+            public override Color SeparatorLight { get { return Panel; } }
+            public override Color CheckBackground { get { return Pressed; } }
+            public override Color CheckSelectedBackground { get { return Pressed; } }
+            public override Color CheckPressedBackground { get { return Pressed; } }
+        }
+
+        public class DarkRenderer : ToolStripProfessionalRenderer
+        {
+            public DarkRenderer() : base(new DarkColors()) { RoundedEdges = false; }
+            protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+            {
+                e.TextColor = e.Item.Enabled ? Ink : Dim;
+                base.OnRenderItemText(e);
+            }
+            protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+            {
+                e.ArrowColor = Ink;
+                base.OnRenderArrow(e);
+            }
+            protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+            {
+                var r = e.ImageRectangle;
+                using (var b = new SolidBrush(Accent))
+                    e.Graphics.FillEllipse(b, r.X + r.Width / 2 - 3, r.Y + r.Height / 2 - 3, 7, 7);
+            }
+        }
+    }
+
+    // Flat rounded button that matches the dark library. Dropdown = shows a small arrow.
+    class DarkButton : Control
+    {
+        bool hover, down;
+        public bool Dropdown;
+        public bool Toggled;
+
+        public DarkButton(string text, bool dropdown = false)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
+            Dropdown = dropdown;
+            Text = text;
+            Font = new Font("Segoe UI", 9.75f);
+            ForeColor = Dark.Ink;
+            Cursor = Cursors.Hand;
+            Height = 32;
+            Margin = new Padding(4, 0, 4, 0);
+            FitWidth();
+        }
+
+        string Shown { get { return Text + (Dropdown ? "  \u25BE" : ""); } }
+
+        public void FitWidth()
+        {
+            Width = TextRenderer.MeasureText(Shown, Font).Width + 26;
+        }
+
+        protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); FitWidth(); Invalidate(); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(Parent != null ? Parent.BackColor : Dark.Bg);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var r = new Rectangle(0, 0, Width - 1, Height - 1);
+            Color fill = down ? Dark.Pressed : hover ? Dark.Hover : Toggled ? Dark.Pressed : Dark.Button;
+            using (var path = Dark.Rounded(r, 6))
+            using (var b = new SolidBrush(fill))
+                g.FillPath(b, path);
+            TextRenderer.DrawText(g, Shown, Font, r, Enabled ? ForeColor : Dark.Dim,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; down = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { down = true; Invalidate(); } base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { down = false; Invalidate(); base.OnMouseUp(e); }
+
+        // Opens a dark menu under the button.
+        public void ShowMenu(ContextMenuStrip m) { m.Show(this, new Point(0, Height + 2)); }
+    }
+
+    // Search field styled like the buttons.
+    class DarkSearch : Panel
+    {
+        public readonly TextBox Box;
+        public DarkSearch(string cue, int width)
+        {
+            Size = new Size(width, 32);
+            Margin = new Padding(4, 0, 4, 0);
+            Padding = new Padding(10, 8, 8, 4);
+            BackColor = Dark.Button;
+            Box = new TextBox { BorderStyle = BorderStyle.None, Dock = DockStyle.Fill, BackColor = Dark.Button, ForeColor = Dark.Ink, Font = new Font("Segoe UI", 9.75f) };
+            Box.HandleCreated += delegate { Native.SendMessage(Box.Handle, Native.EM_SETCUEBANNER, new IntPtr(1), cue); };
+            Controls.Add(Box);
+            Resize += delegate { Region = new Region(Dark.Rounded(new Rectangle(0, 0, Width, Height), 6)); };
+        }
+    }
+
+    // A row of controls kept centred in a full-width bar.
+    class CenterBar : Panel
+    {
+        public readonly FlowLayoutPanel Row;
+        public CenterBar(int height)
+        {
+            Height = height;
+            BackColor = Dark.Bg;
+            Row = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, BackColor = Dark.Bg, Margin = new Padding(0), Padding = new Padding(0) };
+            Controls.Add(Row);
+            Resize += delegate { Center(); };
+            Row.SizeChanged += delegate { Center(); };
+        }
+        void Center()
+        {
+            Row.Left = Math.Max(6, (ClientSize.Width - Row.Width) / 2);
+            Row.Top = Math.Max(0, (ClientSize.Height - Row.Height) / 2);
+        }
+    }
+
+    // ------------------------------------------------------------------ video preview images
+    // Windows already makes preview pictures of videos for Explorer; LiteWall asks for those.
+    static class ShellThumbs
+    {
+        [ComImport, Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IShellItemImageFactory { [PreserveSig] int GetImage(SIZE size, int flags, out IntPtr phbm); }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct SIZE { public int cx, cy; }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+        static extern void SHCreateItemFromParsingName(string path, IntPtr pbc, [MarshalAs(UnmanagedType.LPStruct)] Guid riid,
+            [MarshalAs(UnmanagedType.Interface)] out IShellItemImageFactory item);
+
+        [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr h);
+
+        const int SIIGBF_BIGGERSIZEOK = 0x1, SIIGBF_THUMBNAILONLY = 0x8;
+
+        // Returns a picture from the video, or null if Windows can't make one (e.g. a codec is missing).
+        public static Bitmap Get(string path, int width, int height)
+        {
+            IShellItemImageFactory f = null;
+            try
+            {
+                SHCreateItemFromParsingName(path, IntPtr.Zero, typeof(IShellItemImageFactory).GUID, out f);
+                IntPtr hbm;
+                int hr = f.GetImage(new SIZE { cx = width, cy = height }, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK, out hbm);
+                if (hr < 0 || hbm == IntPtr.Zero) return null;
+                try { using (var img = Image.FromHbitmap(hbm)) return new Bitmap(img); }
+                finally { DeleteObject(hbm); }
+            }
+            catch { return null; }
+            finally { if (f != null) { try { Marshal.ReleaseComObject(f); } catch { } } }
+        }
+    }
+
+    // Fetches previews one by one on a background thread, only for tiles that are on screen.
+    class ThumbnailLoader : IDisposable
+    {
+        readonly Queue<TileGrid.Tile> queue = new Queue<TileGrid.Tile>();
+        readonly object gate = new object();
+        readonly AutoResetEvent signal = new AutoResetEvent(false);
+        readonly Control ui;
+        volatile bool stop;
+        public event Action<TileGrid.Tile> Loaded;
+
+        public ThumbnailLoader(Control ui)
+        {
+            this.ui = ui;
+            var t = new Thread(Run) { IsBackground = true, Name = "LiteWall previews" };
+            t.SetApartmentState(ApartmentState.STA);   // the Windows shell needs this
+            t.Start();
+        }
+
+        public void Request(TileGrid.Tile tile) { lock (gate) queue.Enqueue(tile); signal.Set(); }
+
+        void Run()
+        {
+            while (!stop)
+            {
+                TileGrid.Tile t = null;
+                lock (gate) if (queue.Count > 0) t = queue.Dequeue();
+                if (t == null) { signal.WaitOne(500); continue; }
+                Bitmap b = File.Exists(t.Path) ? ShellThumbs.Get(t.Path, 480, 270) : null;
+                if (stop) { if (b != null) b.Dispose(); break; }
+                try
+                {
+                    ui.BeginInvoke((Action)delegate
+                    {
+                        if (ui.IsDisposed || stop) { if (b != null) b.Dispose(); return; }
+                        t.Thumb = b;
+                        t.Failed = b == null;
+                        if (Loaded != null) Loaded(t);
+                    });
+                }
+                catch { if (b != null) b.Dispose(); }
+            }
+        }
+
+        public void Dispose() { stop = true; signal.Set(); }
+    }
+
+    // The scrolling gallery of video tiles.
+    class TileGrid : ScrollableControl
+    {
+        public class Tile
+        {
+            public string Path, Name;
+            public Bitmap Thumb;
+            public bool Requested, Failed, Playing, Missing, Custom;
+        }
+
+        public readonly List<Tile> Tiles = new List<Tile>();
+        public string EmptyText = "Drag your videos in here, or click Import.";
+        public event Action<Tile> TileClicked;
+        public event Action<Tile, Point> TileRightClicked;
+        public event Action<Tile> ThumbNeeded;
+
+        int hover = -1, cols = 3, tileW = 240, tileH = 135, gap = 14, pad = 14;
+        float k = 1f;
+        Font nameFont, badgeFont, glyphFont;
+
+        public TileGrid()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            AutoScroll = true;
+            BackColor = Dark.Bg;
+            nameFont = new Font("Segoe UI", 9.5f);
+            badgeFont = new Font("Segoe UI", 8.25f, FontStyle.Bold);
+            glyphFont = new Font(Fonts.Family("Segoe MDL2 Assets", "Segoe Fluent Icons", "Segoe UI Symbol"), 22f);
+            Dark.DarkScrollbars(this);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            try { using (var g = CreateGraphics()) k = g.DpiX / 96f; } catch { }
+            gap = (int)(14 * k); pad = (int)(14 * k);
+            Relayout();
+        }
+
+        public void SetTiles(IEnumerable<Tile> tiles)
+        {
+            Tiles.Clear();
+            Tiles.AddRange(tiles);
+            hover = -1;
+            Relayout();
+            Invalidate();
+        }
+
+        void Relayout()
+        {
+            // Always leave room for the scrollbar, so tiles don't jump in size or touch it when it appears.
+            int w = Math.Max(1, ClientSize.Width - pad * 2 - (VerticalScroll.Visible ? 0 : SystemInformation.VerticalScrollBarWidth));
+            int minTile = (int)(220 * k);
+            cols = Math.Max(1, Math.Min(6, (w + gap) / (minTile + gap)));
+            tileW = Math.Max(40, (w - gap * (cols - 1)) / cols);
+            tileH = tileW * 9 / 16;
+            int rows = (Tiles.Count + cols - 1) / cols;
+            AutoScrollMinSize = new Size(0, rows == 0 ? 0 : pad * 2 + rows * tileH + (rows - 1) * gap);
+        }
+
+        Rectangle TileRect(int i)
+        {
+            int r = i / cols, c = i % cols;
+            return new Rectangle(pad + c * (tileW + gap), pad + r * (tileH + gap) + AutoScrollPosition.Y, tileW, tileH);
+        }
+
+        int HitTest(Point p)
+        {
+            for (int i = 0; i < Tiles.Count; i++) if (TileRect(i).Contains(p)) return i;
+            return -1;
+        }
+
+        protected override void OnResize(EventArgs e) { base.OnResize(e); Relayout(); Invalidate(); }
+        protected override void OnScroll(ScrollEventArgs se) { base.OnScroll(se); Invalidate(); }
+        protected override void OnMouseWheel(MouseEventArgs e) { base.OnMouseWheel(e); Invalidate(); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(BackColor);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+
+            if (Tiles.Count == 0)
+            {
+                TextRenderer.DrawText(g, EmptyText, nameFont, ClientRectangle, Dark.Dim,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
+                return;
+            }
+
+            int radius = (int)(8 * k);
+            for (int i = 0; i < Tiles.Count; i++)
+            {
+                var r = TileRect(i);
+                if (!r.IntersectsWith(e.ClipRectangle)) continue;
+                var t = Tiles[i];
+                if (!t.Requested && !t.Missing) { t.Requested = true; if (ThumbNeeded != null) ThumbNeeded(t); }
+
+                using (var path = Dark.Rounded(r, radius))
+                {
+                    var state = g.Save();
+                    g.SetClip(path);
+                    using (var b = new SolidBrush(Dark.Tile)) g.FillRectangle(b, r);
+                    if (t.Thumb != null) DrawCover(g, t.Thumb, r);
+                    else
+                    {
+                        // No picture (yet): a film glyph and the name.
+                        var top = new Rectangle(r.X, r.Y, r.Width, r.Height * 3 / 5);
+                        TextRenderer.DrawText(g, t.Missing ? "\uE783" : "\uE714", glyphFont, top, Dark.Dim,
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.Bottom);
+                        var bottom = new Rectangle(r.X + 8, r.Y + r.Height * 3 / 5 + 4, r.Width - 16, r.Height * 2 / 5 - 8);
+                        TextRenderer.DrawText(g, t.Missing ? "File missing - right-click to remove" : t.Name, nameFont, bottom, Dark.Dim,
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.EndEllipsis | TextFormatFlags.WordBreak);
+                    }
+                    if (i == hover && t.Thumb != null)
+                    {
+                        // Name strip along the bottom while hovering.
+                        int h = nameFont.Height + (int)(12 * k);
+                        var strip = new Rectangle(r.X, r.Bottom - h, r.Width, h);
+                        using (var b = new SolidBrush(Color.FromArgb(190, 12, 14, 20))) g.FillRectangle(b, strip);
+                        TextRenderer.DrawText(g, t.Name, nameFont, Rectangle.Inflate(strip, -(int)(10 * k), 0), Dark.Ink,
+                            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+                    }
+                    g.Restore(state);
+
+                    if (t.Playing)
+                        using (var pen = new Pen(Dark.Accent, 2.5f * k)) g.DrawPath(pen, path);
+                    else if (i == hover)
+                        using (var pen = new Pen(Color.FromArgb(150, 255, 255, 255), 1.5f * k)) g.DrawPath(pen, path);
+                }
+
+                if (t.Playing) Badge(g, r, "Playing", Dark.Accent, Color.FromArgb(10, 30, 45), true);
+                if (t.Custom) Badge(g, r, "\u2699", Color.FromArgb(200, 22, 25, 34), Dark.Ink, false);
+            }
+        }
+
+        // Small pill in the top-left (left = true) or top-right corner of a tile.
+        void Badge(Graphics g, Rectangle r, string text, Color back, Color fore, bool left)
+        {
+            var size = TextRenderer.MeasureText(text, badgeFont);
+            int w = size.Width + (int)(8 * k), h = size.Height + (int)(4 * k), m = (int)(8 * k);
+            var b = new Rectangle(left ? r.X + m : r.Right - m - w, r.Y + m, w, h);
+            using (var path = Dark.Rounded(b, h / 2))
+            using (var br = new SolidBrush(back))
+                g.FillPath(br, path);
+            TextRenderer.DrawText(g, text, badgeFont, b, fore, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        }
+
+        static void DrawCover(Graphics g, Image img, Rectangle r)
+        {
+            float s = Math.Max((float)r.Width / img.Width, (float)r.Height / img.Height);
+            int w = (int)Math.Ceiling(img.Width * s), h = (int)Math.Ceiling(img.Height * s);
+            g.DrawImage(img, new Rectangle(r.X + (r.Width - w) / 2, r.Y + (r.Height - h) / 2, w, h));
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            int h = HitTest(e.Location);
+            Cursor = h >= 0 ? Cursors.Hand : Cursors.Default;
+            if (h != hover) { hover = h; Invalidate(); }
+        }
+
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); if (hover != -1) { hover = -1; Invalidate(); } }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            int i = HitTest(e.Location);
+            if (i < 0) return;
+            if (e.Button == MouseButtons.Left && TileClicked != null) TileClicked(Tiles[i]);
+            else if (e.Button == MouseButtons.Right && TileRightClicked != null) TileRightClicked(Tiles[i], e.Location);
+        }
+
+    }
+
+    // ------------------------------------------------------------------ per-video settings
+    class VideoSettings
+    {
+        public string Name;              // shown in the library instead of the file name (null = file name)
+        public string Scale;             // fill | fit | stretch, or null = use the default
+        public string Anchor = "center"; // which part stays in view when Fill crops: center | top | bottom | left | right
+        public double Speed = 1.0;       // 0.25 - 2.0
+        public bool? Sound;              // null = use the default
+        public int Volume = 40;          // used when Sound is on
+
+        public bool IsDefault
+        {
+            get { return string.IsNullOrEmpty(Name) && Scale == null && Anchor == "center" && Math.Abs(Speed - 1.0) < 0.001 && Sound == null; }
+        }
+
+        public VideoSettings Copy() { return (VideoSettings)MemberwiseClone(); }
+    }
+
+    // Stored in %APPDATA%\LiteWall\videos.tsv, one line per video (tabs can't appear in Windows paths).
+    static class VideoSettingsStore
+    {
+        static Dictionary<string, VideoSettings> map;
+        static string FilePath { get { return Path.Combine(Settings.Dir, "videos.tsv"); } }
+
+        static void EnsureLoaded()
+        {
+            if (map != null) return;
+            map = new Dictionary<string, VideoSettings>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (!File.Exists(FilePath)) return;
+                foreach (var line in File.ReadAllLines(FilePath, Encoding.UTF8))
+                {
+                    var f = line.Split('\t');
+                    if (f.Length < 7 || f[0].Length == 0) continue;
+                    var v = new VideoSettings
+                    {
+                        Name = f[1].Length > 0 ? f[1] : null,
+                        Scale = f[2].Length > 0 ? f[2] : null,
+                        Anchor = f[3].Length > 0 ? f[3] : "center",
+                        Sound = f[5] == "1" ? true : f[5] == "0" ? (bool?)false : null
+                    };
+                    double sp; int vol;
+                    if (double.TryParse(f[4], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out sp))
+                        v.Speed = Math.Max(0.25, Math.Min(2.0, sp));
+                    if (int.TryParse(f[6], out vol)) v.Volume = Math.Max(0, Math.Min(100, vol));
+                    map[f[0]] = v;
+                }
+            }
+            catch { }
+        }
+
+        public static VideoSettings Get(string path)
+        {
+            EnsureLoaded();
+            VideoSettings v;
+            return path != null && map.TryGetValue(path, out v) ? v.Copy() : new VideoSettings();
+        }
+
+        public static bool HasCustom(string path) { EnsureLoaded(); return path != null && map.ContainsKey(path); }
+
+        public static void Set(string path, VideoSettings v)
+        {
+            EnsureLoaded();
+            if (v == null || v.IsDefault) map.Remove(path); else map[path] = v.Copy();
+            Save();
+        }
+
+        public static void Remove(string path) { EnsureLoaded(); if (map.Remove(path)) Save(); }
+
+        static void Save()
+        {
+            try
+            {
+                Directory.CreateDirectory(Settings.Dir);
+                var lines = map.Select(kv => string.Join("\t", new[]
+                {
+                    kv.Key,
+                    (kv.Value.Name ?? "").Replace("\t", " ").Replace("\r", " ").Replace("\n", " "),
+                    kv.Value.Scale ?? "",
+                    kv.Value.Anchor ?? "center",
+                    kv.Value.Speed.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture),
+                    kv.Value.Sound == null ? "" : kv.Value.Sound.Value ? "1" : "0",
+                    kv.Value.Volume.ToString()
+                })).ToArray();
+                File.WriteAllLines(FilePath, lines, Encoding.UTF8);
+            }
+            catch { }
+        }
+    }
+
+    // What one player should do with one video (the global settings plus that video's own).
+    class PlaybackOptions
+    {
+        public string Scale = "fill", Anchor = "center";
+        public bool Mute = true;
+        public int Volume = 40;
+        public float Rate = 1f;
+    }
+
+    // ------------------------------------------------------------------ "Edit settings" for one video (right-click a tile)
+    class VideoSettingsForm : Form
+    {
+        readonly TextBox name;
+        readonly ComboBox fit, anchor, sound;
+        readonly TrackBar speed, volume;
+        readonly Label speedText, volumeText;
+        readonly Settings global;
+        public VideoSettings Result;
+
+        static readonly string[] FitKeys = { null, "fill", "fit", "stretch" };
+        static readonly string[] AnchorKeys = { "center", "top", "bottom", "left", "right" };
+
+        public VideoSettingsForm(string path, VideoSettings current, Settings global)
+        {
+            this.global = global;
+            Text = "Video settings";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false; ShowIcon = false;
+            StartPosition = FormStartPosition.CenterParent;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96f, 96f);
+            Font = new Font("Segoe UI", 9.75f);
+            Dark.StyleWindow(this);
+            ClientSize = new Size(460, 392);
+            Padding = new Padding(18, 14, 18, 14);
+
+            var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, BackColor = Dark.Bg };
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+            var file = new Label { Text = Path.GetFileName(path), AutoSize = true, ForeColor = Dark.Dim, MaximumSize = new Size(400, 0), Margin = new Padding(3, 0, 3, 12) };
+            grid.RowCount = 1;
+            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            grid.Controls.Add(file, 0, 0);
+            grid.SetColumnSpan(file, 2);
+
+            name = new TextBox { Text = current.Name ?? "", Dock = DockStyle.Fill, BorderStyle = BorderStyle.FixedSingle, BackColor = Dark.Button, ForeColor = Dark.Ink };
+            name.HandleCreated += delegate { Native.SendMessage(name.Handle, Native.EM_SETCUEBANNER, new IntPtr(1), Path.GetFileNameWithoutExtension(path)); };
+            Row(grid, "Name", name);
+
+            fit = Combo(new[] { "Use default (" + ScaleLabel(global.Scale) + ")", "Fill screen (crop edges)", "Fit (black bars)", "Stretch" });
+            fit.SelectedIndex = Math.Max(0, Array.IndexOf(FitKeys, current.Scale));
+            Row(grid, "Fit", fit);
+
+            anchor = Combo(new[] { "Centre", "Top", "Bottom", "Left", "Right" });
+            anchor.SelectedIndex = Math.Max(0, Array.IndexOf(AnchorKeys, current.Anchor ?? "center"));
+            Row(grid, "Crop focus", anchor);
+            fit.SelectedIndexChanged += delegate { UpdateEnabled(); };
+
+            var speedRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, BackColor = Dark.Bg, Margin = new Padding(0) };
+            speed = new TrackBar { Minimum = 5, Maximum = 40, TickFrequency = 5, SmallChange = 1, LargeChange = 5, Width = 220, BackColor = Dark.Bg };
+            speed.Value = Math.Max(5, Math.Min(40, (int)Math.Round(current.Speed * 20)));   // steps of 0.05x
+            speedText = new Label { AutoSize = true, ForeColor = Dark.Ink, Margin = new Padding(6, 8, 3, 0) };
+            speed.ValueChanged += delegate { speedText.Text = (speed.Value / 20.0).ToString("0.00") + "\u00D7"; };
+            speedText.Text = (speed.Value / 20.0).ToString("0.00") + "\u00D7";
+            speedRow.Controls.Add(speed);
+            speedRow.Controls.Add(speedText);
+            Row(grid, "Speed", speedRow);
+
+            sound = Combo(new[] { "Use default (" + (global.Sound ? "on" : "off") + ")", "On", "Off" });
+            sound.SelectedIndex = current.Sound == null ? 0 : current.Sound.Value ? 1 : 2;
+            Row(grid, "Sound", sound);
+            sound.SelectedIndexChanged += delegate { UpdateEnabled(); };
+
+            var volRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, BackColor = Dark.Bg, Margin = new Padding(0) };
+            volume = new TrackBar { Minimum = 0, Maximum = 100, TickFrequency = 10, Width = 220, Value = current.Volume, BackColor = Dark.Bg };
+            volumeText = new Label { AutoSize = true, ForeColor = Dark.Ink, Margin = new Padding(6, 8, 3, 0), Text = current.Volume + "%" };
+            volume.ValueChanged += delegate { volumeText.Text = volume.Value + "%"; };
+            volRow.Controls.Add(volume);
+            volRow.Controls.Add(volumeText);
+            Row(grid, "Volume", volRow);
+
+            var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 40, FlowDirection = FlowDirection.RightToLeft, BackColor = Dark.Bg };
+            var save = new DarkButton("Save");
+            var cancel = new DarkButton("Cancel");
+            var reset = new DarkButton("Reset to defaults");
+            save.Click += delegate { Save(); };
+            cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
+            reset.Click += delegate
+            {
+                name.Text = ""; fit.SelectedIndex = 0; anchor.SelectedIndex = 0; speed.Value = 20; sound.SelectedIndex = 0; volume.Value = global.Volume;
+            };
+            buttons.Controls.Add(save);
+            buttons.Controls.Add(cancel);
+            buttons.Controls.Add(reset);
+
+            Controls.Add(grid);
+            Controls.Add(buttons);
+            CancelButton = null;
+            KeyPreview = true;
+            KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Escape) { DialogResult = DialogResult.Cancel; Close(); }
+                else if (e.KeyCode == Keys.Enter && !(ActiveControl is TrackBar)) { e.SuppressKeyPress = true; Save(); }
+            };
+            UpdateEnabled();
+        }
+
+        static string ScaleLabel(string s) { return s == "fit" ? "Fit" : s == "stretch" ? "Stretch" : "Fill"; }
+
+        static ComboBox Combo(string[] items)
+        {
+            var c = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = Dark.Button, ForeColor = Dark.Ink, Dock = DockStyle.Fill };
+            c.Items.AddRange(items);
+            return c;
+        }
+
+        static void Row(TableLayoutPanel grid, string label, Control control)
+        {
+            int row = grid.RowCount++;
+            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            grid.Controls.Add(new Label { Text = label, AutoSize = true, ForeColor = Dark.Dim, Margin = new Padding(3, 9, 3, 3) }, 0, row);
+            control.Margin = new Padding(3, 4, 3, 4);
+            grid.Controls.Add(control, 1, row);
+        }
+
+        void UpdateEnabled()
+        {
+            string effectiveFit = FitKeys[fit.SelectedIndex] ?? global.Scale;
+            anchor.Enabled = effectiveFit == "fill" || effectiveFit == null;
+            bool soundOn = sound.SelectedIndex == 1 || (sound.SelectedIndex == 0 && global.Sound);
+            volume.Enabled = sound.SelectedIndex == 1;
+            volumeText.ForeColor = volume.Enabled ? Dark.Ink : Dark.Dim;
+            if (sound.SelectedIndex == 0) volumeText.Text = soundOn ? "default" : "off";
+            else if (sound.SelectedIndex == 2) volumeText.Text = "off";
+            else volumeText.Text = volume.Value + "%";
+        }
+
+        void Save()
+        {
+            Result = new VideoSettings
+            {
+                Name = name.Text.Trim().Length > 0 ? name.Text.Trim() : null,
+                Scale = FitKeys[fit.SelectedIndex],
+                Anchor = AnchorKeys[anchor.SelectedIndex],
+                Speed = speed.Value / 20.0,
+                Sound = sound.SelectedIndex == 0 ? (bool?)null : sound.SelectedIndex == 1,
+                Volume = volume.Value
+            };
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+    }
+
+    // ------------------------------------------------------------------ Options window (everything that isn't per video)
+    class OptionsForm : Form
+    {
+        readonly TrayApp app;
+        readonly FlowLayoutPanel stack;
+
+        public OptionsForm(TrayApp app)
+        {
+            this.app = app;
+            Text = "LiteWall options";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false; ShowIcon = false;
+            StartPosition = FormStartPosition.CenterParent;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96f, 96f);
+            Font = new Font("Segoe UI", 9.75f);
+            Dark.StyleWindow(this);
+            ClientSize = new Size(420, 600);
+
+            stack = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true,
+                Padding = new Padding(18, 10, 18, 18), BackColor = Dark.Bg
+            };
+            Dark.DarkScrollbars(stack);
+            Controls.Add(stack);
+
+            Header("Wallpaper");
+            Pick("Default fit", new[] { "Fill screen (crop edges)", "Fit (black bars)", "Stretch" },
+                app.S.Scale == "fit" ? 1 : app.S.Scale == "stretch" ? 2 : 0,
+                i => { app.S.Scale = i == 1 ? "fit" : i == 2 ? "stretch" : "fill"; app.ApplyScale(); });
+            Check("Play sound", app.S.Sound, v => { app.S.Sound = v; app.ApplySound(); });
+            Slider("Volume", 0, 100, app.S.Volume, v => { app.S.Volume = v; app.ApplyVolume(); });
+
+            Header("Pause the wallpaper");
+            Check("When an app is fullscreen", app.S.PauseFullscreen, v => { app.S.PauseFullscreen = v; app.ApplyPauseRules(); });
+            Check("When a window is maximised", app.S.PauseMaximized, v => { app.S.PauseMaximized = v; app.ApplyPauseRules(); });
+            Check("On battery", app.S.PauseBattery, v => { app.S.PauseBattery = v; app.ApplyPauseRules(); });
+
+            Header("Desktop widgets");
+            Check("Show clock", app.S.ShowClock, v => { app.S.ShowClock = v; app.WidgetsChanged(); });
+            Pick("Clock style", new[] { "Neon (matches the wallpaper)", "Clean" }, app.S.ClockStyle == "clean" ? 1 : 0,
+                i => { app.S.ClockStyle = i == 1 ? "clean" : "neon"; app.WidgetsChanged(); });
+            var corners = new[] { "tl", "tr", "bl", "br" };
+            Pick("Clock corner", new[] { "Top left", "Top right", "Bottom left", "Bottom right" }, Math.Max(0, Array.IndexOf(corners, app.S.ClockCorner)),
+                i => { app.S.ClockCorner = corners[i]; app.WidgetsChanged(); });
+            Check("Show notes and checklist", app.S.ShowNotes, v => { app.S.ShowNotes = v; app.WidgetsChanged(); });
+            Check("Hide notes until I hover that side", app.S.NotesAutoHide, v => { app.S.NotesAutoHide = v; app.ApplyGlass(); });
+            Slider("Glass strength", 40, 100, app.S.NotesOpacity, v => { app.S.NotesOpacity = v; app.ApplyGlass(); });
+            ButtonRow(new DarkButton("New note"), delegate { app.Widgets.CreateNote(); },
+                      new DarkButton("Reset positions"), delegate { app.Widgets.ResetPositions(); });
+
+            Header("General");
+            Check("Start with Windows", TrayApp.StartWithWindows, v => { TrayApp.StartWithWindows = v; });
+            Check("Check for updates automatically", app.S.AutoUpdate, v => { app.S.AutoUpdate = v; app.S.Save(); });
+            Info("LiteWall " + Updater.VersionText + (app.Updates != null && app.Updates.Configured ? "  \u00B7  updates from " + app.Updates.Repo : ""));
+            ButtonRow(new DarkButton("Check for updates"), delegate { app.Updates.Check(true); }, null, null);
+        }
+
+        int ContentWidth { get { return ClientSize.Width - 50; } }
+
+        void Header(string text)
+        {
+            stack.Controls.Add(new Label { Text = text.ToUpperInvariant(), AutoSize = true, ForeColor = Dark.Accent, Font = Fonts.Display(10.5f), Margin = new Padding(0, 14, 0, 6) });
+        }
+
+        void Info(string text)
+        {
+            stack.Controls.Add(new Label { Text = text, AutoSize = true, ForeColor = Dark.Dim, MaximumSize = new Size(360, 0), Margin = new Padding(0, 6, 0, 6) });
+        }
+
+        void Check(string text, bool value, Action<bool> changed)
+        {
+            var c = new CheckBox { Text = text, Checked = value, AutoSize = true, ForeColor = Dark.Ink, Margin = new Padding(0, 3, 0, 3) };
+            c.CheckedChanged += delegate { changed(c.Checked); };
+            stack.Controls.Add(c);
+        }
+
+        void Pick(string label, string[] items, int selected, Action<int> changed)
+        {
+            stack.Controls.Add(new Label { Text = label, AutoSize = true, ForeColor = Dark.Dim, Margin = new Padding(0, 6, 0, 2) });
+            var c = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = Dark.Button, ForeColor = Dark.Ink, Width = 260 };
+            c.Items.AddRange(items);
+            c.SelectedIndex = Math.Max(0, Math.Min(items.Length - 1, selected));
+            c.SelectedIndexChanged += delegate { changed(c.SelectedIndex); };
+            stack.Controls.Add(c);
+        }
+
+        void Slider(string label, int min, int max, int value, Action<int> changed)
+        {
+            stack.Controls.Add(new Label { Text = label, AutoSize = true, ForeColor = Dark.Dim, Margin = new Padding(0, 6, 0, 0) });
+            var t = new TrackBar { Minimum = min, Maximum = max, TickFrequency = 10, Value = Math.Max(min, Math.Min(max, value)), Width = 260, BackColor = Dark.Bg };
+            t.Scroll += delegate { changed(t.Value); };
+            stack.Controls.Add(t);
+        }
+
+        void ButtonRow(DarkButton a, EventHandler aClick, DarkButton b, EventHandler bClick)
+        {
+            var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, BackColor = Dark.Bg, Margin = new Padding(0, 6, 0, 4) };
+            a.Margin = new Padding(0, 0, 8, 0);
+            a.Click += aClick;
+            row.Controls.Add(a);
+            if (b != null) { b.Click += bClick; b.Margin = new Padding(0); row.Controls.Add(b); }
+            stack.Controls.Add(row);
+        }
+    }
+
+    // ------------------------------------------------------------------ the library (gallery) window
     class LibraryForm : Form
     {
         readonly TrayApp app;
-        readonly ListBox list;
-        readonly ComboBox target;
+        readonly TileGrid grid;
+        readonly DarkSearch search;
+        readonly DarkButton sortButton, targetButton, fitButton, soundButton, pauseButton;
+        readonly ThumbnailLoader loader;
+        readonly Dictionary<string, TileGrid.Tile> tiles = new Dictionary<string, TileGrid.Tile>(StringComparer.OrdinalIgnoreCase);
+        string target = "*";   // which monitor a click applies to ("*" = all)
 
-        class Item
-        {
-            public string Path; public string Label;
-            public override string ToString() { return Label; }
-        }
+        static readonly string[] SortKeys = { "name", "name-desc", "newest", "oldest" };
+        static readonly string[] SortNames = { "Name A\u2013Z", "Name Z\u2013A", "Newest first", "Oldest first" };
 
         public LibraryForm(TrayApp app)
         {
             this.app = app;
-            Text = "LiteWall - Video Library";
+            Text = "LiteWall";
             AutoScaleMode = AutoScaleMode.Dpi;
             AutoScaleDimensions = new SizeF(96f, 96f);
-            ClientSize = new Size(660, 600);
-            MinimumSize = new Size(560, 440);
+            Font = new Font("Segoe UI", 9.75f);
+            Dark.StyleWindow(this);
+            ClientSize = new Size(900, 640);
+            MinimumSize = new Size(820, 420);
             StartPosition = FormStartPosition.CenterScreen;
-            Font = new Font("Segoe UI", 9f);
             ShowIcon = false;
             AllowDrop = true;
 
-            var hint = new Label
-            {
-                Dock = DockStyle.Top, Height = 34, Padding = new Padding(8, 8, 8, 0),
-                Text = "Drag your MP4s in here, or click Import. Double-click a video to put it on every monitor."
-            };
-
-            list = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false, AllowDrop = true, HorizontalScrollbar = true };
-            list.DoubleClick += delegate { ApplySelected("*"); };
-            list.DragEnter += OnDragEnter; list.DragDrop += OnDragDrop;
-            DragEnter += OnDragEnter; DragDrop += OnDragDrop;
-
-            var listHolder = new Panel { Dock = DockStyle.Fill, Padding = new Padding(8, 0, 4, 8) };
-            listHolder.Controls.Add(list);
-
-            var side = new FlowLayoutPanel
-            {
-                Dock = DockStyle.Right, Width = 230, FlowDirection = FlowDirection.TopDown,
-                WrapContents = false, AutoScroll = true, Padding = new Padding(4, 0, 8, 8)
-            };
-
-            side.Controls.Add(MakeButton("Import videos...", delegate { Import(); }));
-            side.Controls.Add(MakeButton("Remove from library", delegate
-            {
-                var it = list.SelectedItem as Item;
-                if (it != null) { app.RemoveFromLibrary(it.Path); RefreshList(); }
-            }));
-            side.Controls.Add(MakeButton("Open library folder", delegate
+            // ---- top bar
+            var top = new CenterBar(58) { Dock = DockStyle.Top };
+            var import = new DarkButton("Import");
+            import.Click += delegate { Import(); };
+            var folder = new DarkButton("Folder");
+            folder.Click += delegate
             {
                 try { Directory.CreateDirectory(Settings.LibraryFolder); Process.Start("explorer.exe", "\"" + Settings.LibraryFolder + "\""); } catch { }
-            }));
-            side.Controls.Add(MakeButton("Rescan library folder", delegate { app.ScanLibraryFolder(); RefreshList(); }));
+            };
+            search = new DarkSearch("Search", 170);
+            search.Box.TextChanged += delegate { RefreshTiles(); };
+            var clear = new DarkButton("Clear");
+            clear.Click += delegate { search.Box.Clear(); };
+            sortButton = new DarkButton(SortNames[Math.Max(0, Array.IndexOf(SortKeys, app.S.LibrarySort))], true);
+            sortButton.Click += delegate { ShowSortMenu(); };
+            var refresh = new DarkButton("Refresh");
+            refresh.Click += delegate { app.ScanLibraryFolder(); RefreshTiles(); };
+            var random = new DarkButton("Random");
+            random.Click += delegate { PlayRandom(); };
+            var options = new DarkButton("Options");
+            options.Click += delegate { using (var f = new OptionsForm(app)) f.ShowDialog(this); RefreshBottom(); RefreshTiles(); };
+            top.Row.Controls.AddRange(new Control[] { import, folder, search, clear, sortButton, refresh, random, options });
 
-            side.Controls.Add(Header("Show selected video on"));
-            target = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 205 };
-            target.Items.Add(new Item { Path = "*", Label = "All monitors" });
+            // ---- gallery
+            grid = new TileGrid { Dock = DockStyle.Fill };
+            grid.TileClicked += delegate(TileGrid.Tile t) { if (!t.Missing) SetWallpaper(t.Path, target); };
+            grid.TileRightClicked += delegate(TileGrid.Tile t, Point p) { ShowTileMenu(t, p); };
+            grid.AllowDrop = true;
+            grid.DragEnter += OnDragEnter; grid.DragDrop += OnDragDrop;
+            DragEnter += OnDragEnter; DragDrop += OnDragDrop;
+
+            loader = new ThumbnailLoader(this);
+            grid.ThumbNeeded += delegate(TileGrid.Tile t) { loader.Request(t); };
+            loader.Loaded += delegate { grid.Invalidate(); };
+
+            // ---- bottom bar
+            var bottom = new CenterBar(58) { Dock = DockStyle.Bottom };
+            targetButton = new DarkButton("All monitors", true);
+            targetButton.Click += delegate { ShowTargetMenu(); };
+            fitButton = new DarkButton("Fill", true);
+            fitButton.Click += delegate { ShowFitMenu(); };
+            soundButton = new DarkButton("Sound off");
+            soundButton.Click += delegate { app.S.Sound = !app.S.Sound; app.ApplySound(); RefreshBottom(); };
+            var stop = new DarkButton("Stop");
+            stop.Click += delegate { app.SetVideo(target, null); RefreshTiles(); };
+            pauseButton = new DarkButton("Pause");
+            pauseButton.Click += delegate { app.TogglePause(); RefreshBottom(); };
+            bottom.Row.Controls.AddRange(new Control[] { targetButton, fitButton, soundButton, stop, pauseButton });
+
+            Controls.Add(grid);
+            Controls.Add(top);
+            Controls.Add(bottom);
+
+            RefreshBottom();
+            RefreshTiles();
+        }
+
+        // ---------- tiles
+        public void RefreshTiles()
+        {
+            string q = search.Box.Text.Trim();
+            var playing = new HashSet<string>(app.Players.Select(p => p.VideoPath), StringComparer.OrdinalIgnoreCase);
+            var list = new List<TileGrid.Tile>();
+            var order = app.S.Library.ToList();   // in the order they were added
+            for (int i = 0; i < order.Count; i++)
+            {
+                string path = order[i];
+                TileGrid.Tile t;
+                if (!tiles.TryGetValue(path, out t)) { t = new TileGrid.Tile { Path = path }; tiles[path] = t; }
+                t.Name = app.DisplayName(path);
+                t.Missing = !File.Exists(path);
+                t.Playing = playing.Contains(path);
+                t.Custom = VideoSettingsStore.HasCustom(path);
+                if (q.Length > 0 && t.Name.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0
+                    && Path.GetFileName(path).IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                list.Add(t);
+            }
+            switch (app.S.LibrarySort)
+            {
+                case "name-desc": list = list.OrderByDescending(t => t.Name, StringComparer.CurrentCultureIgnoreCase).ToList(); break;
+                case "newest": list.Reverse(); break;
+                case "oldest": break;
+                default: list = list.OrderBy(t => t.Name, StringComparer.CurrentCultureIgnoreCase).ToList(); break;
+            }
+            grid.EmptyText = q.Length > 0 ? "No videos match \u201C" + q + "\u201D." : "Drag your videos in here, or click Import.";
+            grid.SetTiles(list);
+        }
+
+        void SetWallpaper(string path, string device)
+        {
+            if (!File.Exists(path)) { MessageBox.Show(this, "That file has been moved or deleted:\n" + path, "LiteWall"); return; }
+            app.SetVideo(device, path);
+            RefreshTiles();
+        }
+
+        void PlayRandom()
+        {
+            var playing = new HashSet<string>(app.Players.Select(p => p.VideoPath), StringComparer.OrdinalIgnoreCase);
+            var pool = grid.Tiles.Where(t => !t.Missing && !playing.Contains(t.Path)).ToList();
+            if (pool.Count == 0) pool = grid.Tiles.Where(t => !t.Missing).ToList();
+            if (pool.Count == 0) return;
+            SetWallpaper(pool[new Random().Next(pool.Count)].Path, target);
+        }
+
+        // ---------- right-click a tile
+        void ShowTileMenu(TileGrid.Tile t, Point at)
+        {
+            var m = Dark.Menu();
+            if (!t.Missing)
+            {
+                var set = Dark.Item("Set as wallpaper", delegate { SetWallpaper(t.Path, target); });
+                set.Font = new Font(m.Font, FontStyle.Bold);
+                m.Items.Add(set);
+                var on = Dark.Item("Set on", null);
+                on.DropDown = Dark.Menu();
+                on.DropDownItems.Add(Dark.Item("All monitors", delegate { SetWallpaper(t.Path, "*"); }));
+                foreach (var s in Monitors())
+                {
+                    string dev = s.Item1;
+                    on.DropDownItems.Add(Dark.Item(s.Item2, delegate { SetWallpaper(t.Path, dev); }));
+                }
+                m.Items.Add(on);
+                m.Items.Add(new ToolStripSeparator());
+                m.Items.Add(Dark.Item("Edit settings\u2026", delegate { EditSettings(t); }));
+                m.Items.Add(Dark.Item("Show in folder", delegate
+                {
+                    try { Process.Start("explorer.exe", "/select,\"" + t.Path + "\""); } catch { }
+                }));
+                m.Items.Add(new ToolStripSeparator());
+            }
+            m.Items.Add(Dark.Item("Remove from library", delegate
+            {
+                app.RemoveFromLibrary(t.Path);
+                TileGrid.Tile old;
+                if (tiles.TryGetValue(t.Path, out old)) { if (old.Thumb != null) old.Thumb.Dispose(); tiles.Remove(t.Path); }
+                RefreshTiles();
+            }));
+            m.Show(grid, at);
+        }
+
+        void EditSettings(TileGrid.Tile t)
+        {
+            using (var f = new VideoSettingsForm(t.Path, VideoSettingsStore.Get(t.Path), app.S))
+            {
+                if (f.ShowDialog(this) != DialogResult.OK || f.Result == null) return;
+                app.SetVideoSettings(t.Path, f.Result);
+            }
+            RefreshTiles();
+        }
+
+        // ---------- dropdowns
+        void ShowSortMenu()
+        {
+            var m = Dark.Menu();
+            for (int i = 0; i < SortKeys.Length; i++)
+            {
+                int idx = i;
+                var item = Dark.Item(SortNames[i], delegate
+                {
+                    app.S.LibrarySort = SortKeys[idx];
+                    app.S.Save();
+                    sortButton.Text = SortNames[idx];
+                    RefreshTiles();
+                });
+                item.Checked = app.S.LibrarySort == SortKeys[i] || (i == 0 && Array.IndexOf(SortKeys, app.S.LibrarySort) < 0);
+                m.Items.Add(item);
+            }
+            sortButton.ShowMenu(m);
+        }
+
+        IEnumerable<Tuple<string, string>> Monitors()
+        {
             var screens = Screen.AllScreens;
             for (int i = 0; i < screens.Length; i++)
+                yield return Tuple.Create(screens[i].DeviceName,
+                    "Monitor " + (i + 1) + "  (" + screens[i].Bounds.Width + "\u00D7" + screens[i].Bounds.Height + (screens[i].Primary ? ", main)" : ")"));
+        }
+
+        void ShowTargetMenu()
+        {
+            var m = Dark.Menu();
+            var all = Dark.Item("All monitors", delegate { target = "*"; RefreshBottom(); });
+            all.Checked = target == "*";
+            m.Items.Add(all);
+            foreach (var s in Monitors())
             {
-                var sc = screens[i];
-                target.Items.Add(new Item
-                {
-                    Path = sc.DeviceName,
-                    Label = "Monitor " + (i + 1) + "  (" + sc.Bounds.Width + "x" + sc.Bounds.Height + (sc.Primary ? ", main)" : ")")
-                });
+                string dev = s.Item1, label = s.Item2;
+                var it = Dark.Item(label, delegate { target = dev; RefreshBottom(); });
+                it.Checked = target == dev;
+                m.Items.Add(it);
             }
-            target.SelectedIndex = 0;
-            side.Controls.Add(target);
-            side.Controls.Add(MakeButton("Apply", delegate { ApplySelected(((Item)target.SelectedItem).Path); }));
-            side.Controls.Add(MakeButton("Turn off on that monitor", delegate
+            targetButton.ShowMenu(m);
+        }
+
+        void ShowFitMenu()
+        {
+            var m = Dark.Menu();
+            var keys = new[] { "fill", "fit", "stretch" };
+            var names = new[] { "Fill screen (crop edges)", "Fit (black bars)", "Stretch" };
+            for (int i = 0; i < keys.Length; i++)
             {
-                app.SetVideo(((Item)target.SelectedItem).Path, null); RefreshList();
-            }));
-
-            side.Controls.Add(Header("Settings"));
-            var scale = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 205 };
-            scale.Items.AddRange(new object[] { "Fill screen (crop edges)", "Fit (black bars)", "Stretch" });
-            scale.SelectedIndex = app.S.Scale == "fit" ? 1 : app.S.Scale == "stretch" ? 2 : 0;
-            scale.SelectedIndexChanged += delegate
-            {
-                app.S.Scale = scale.SelectedIndex == 1 ? "fit" : scale.SelectedIndex == 2 ? "stretch" : "fill";
-                app.ApplyScale();
-            };
-            side.Controls.Add(scale);
-
-            side.Controls.Add(Check("Play sound", app.S.Sound, v => { app.S.Sound = v; app.ApplySound(); }));
-            var vol = new TrackBar { Minimum = 0, Maximum = 100, TickFrequency = 10, Value = app.S.Volume, Width = 205, Height = 30 };
-            vol.Scroll += delegate { app.S.Volume = vol.Value; app.ApplyVolume(); };
-            side.Controls.Add(vol);
-
-            side.Controls.Add(Check("Pause when an app is fullscreen", app.S.PauseFullscreen, v => { app.S.PauseFullscreen = v; app.ApplyPauseRules(); }));
-            side.Controls.Add(Check("Pause when a window is maximised", app.S.PauseMaximized, v => { app.S.PauseMaximized = v; app.ApplyPauseRules(); }));
-            side.Controls.Add(Check("Pause on battery", app.S.PauseBattery, v => { app.S.PauseBattery = v; app.ApplyPauseRules(); }));
-            side.Controls.Add(Check("Start with Windows", TrayApp.StartWithWindows, v => { TrayApp.StartWithWindows = v; }));
-
-            side.Controls.Add(Header("Desktop widgets"));
-            side.Controls.Add(Check("Show clock", app.S.ShowClock, v => { app.S.ShowClock = v; app.WidgetsChanged(); }));
-            var clockStyle = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 205 };
-            clockStyle.Items.AddRange(new object[] { "Neon (matches the wallpaper)", "Clean" });
-            clockStyle.SelectedIndex = app.S.ClockStyle == "clean" ? 1 : 0;
-            clockStyle.SelectedIndexChanged += delegate { app.S.ClockStyle = clockStyle.SelectedIndex == 1 ? "clean" : "neon"; app.WidgetsChanged(); };
-            side.Controls.Add(clockStyle);
-            var corner = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 205 };
-            var corners = new[] { "tl", "tr", "bl", "br" };
-            corner.Items.AddRange(new object[] { "Clock top left", "Clock top right", "Clock bottom left", "Clock bottom right" });
-            corner.SelectedIndex = Math.Max(0, Array.IndexOf(corners, app.S.ClockCorner));
-            corner.SelectedIndexChanged += delegate { app.S.ClockCorner = corners[corner.SelectedIndex]; app.WidgetsChanged(); };
-            side.Controls.Add(corner);
-
-            side.Controls.Add(Check("Show notes and checklist", app.S.ShowNotes, v => { app.S.ShowNotes = v; app.WidgetsChanged(); }));
-            side.Controls.Add(Check("Hide notes until I hover that side", app.S.NotesAutoHide, v => { app.S.NotesAutoHide = v; app.ApplyGlass(); }));
-            side.Controls.Add(new Label { Text = "Glass strength", AutoSize = true, Margin = new Padding(3, 8, 3, 0) });
-            var glass = new TrackBar { Minimum = 40, Maximum = 100, TickFrequency = 10, Value = app.S.NotesOpacity, Width = 205, Height = 30 };
-            glass.Scroll += delegate { app.S.NotesOpacity = glass.Value; app.ApplyGlass(); };
-            side.Controls.Add(glass);
-            side.Controls.Add(MakeButton("New note", delegate { app.Widgets.CreateNote(); }));
-            side.Controls.Add(MakeButton("Reset notes position", delegate { app.Widgets.ResetPositions(); }));
-
-            side.Controls.Add(Header("Updates"));
-            side.Controls.Add(new Label { Text = "Version " + Updater.VersionText + (app.Updates != null && app.Updates.Configured ? "  \u00B7  from " + app.Updates.Repo : ""), AutoSize = true, MaximumSize = new Size(205, 0) });
-            side.Controls.Add(Check("Check for updates automatically", app.S.AutoUpdate, v => { app.S.AutoUpdate = v; app.S.Save(); }));
-            side.Controls.Add(MakeButton("Check for updates", delegate { app.Updates.Check(true); }));
-
-            Controls.Add(listHolder);
-            Controls.Add(side);
-            Controls.Add(hint);
-
-            RefreshList();
-        }
-
-        static Label Header(string text)
-        {
-            return new Label { Text = text, AutoSize = true, Font = new Font("Segoe UI", 9f, FontStyle.Bold), Margin = new Padding(3, 14, 3, 3) };
-        }
-
-        static Button MakeButton(string text, EventHandler onClick)
-        {
-            var b = new Button { Text = text, Width = 205, Height = 28 };
-            b.Click += onClick;
-            return b;
-        }
-
-        static CheckBox Check(string text, bool value, Action<bool> changed)
-        {
-            var c = new CheckBox { Text = text, Checked = value, AutoSize = true };
-            c.CheckedChanged += delegate { changed(c.Checked); };
-            return c;
-        }
-
-        void RefreshList()
-        {
-            var sel = list.SelectedItem as Item;
-            list.BeginUpdate();
-            list.Items.Clear();
-            var playing = app.Players.ToList();
-            foreach (var v in app.S.Library)
-            {
-                int n = playing.Count(p => string.Equals(p.VideoPath, v, StringComparison.OrdinalIgnoreCase));
-                string label = Path.GetFileName(v) + (n > 0 ? "    \u25B6 playing" + (n > 1 ? " on " + n + " monitors" : "") : "");
-                list.Items.Add(new Item { Path = v, Label = label });
+                string key = keys[i];
+                var it = Dark.Item(names[i], delegate { app.S.Scale = key; app.ApplyScale(); RefreshBottom(); });
+                it.Checked = app.S.Scale == key;
+                m.Items.Add(it);
             }
-            list.EndUpdate();
-            if (sel != null)
-                for (int i = 0; i < list.Items.Count; i++)
-                    if (((Item)list.Items[i]).Path == sel.Path) { list.SelectedIndex = i; break; }
-            if (list.SelectedIndex < 0 && list.Items.Count > 0) list.SelectedIndex = 0;
+            fitButton.ShowMenu(m);
         }
 
-        void ApplySelected(string device)
+        void RefreshBottom()
         {
-            var it = list.SelectedItem as Item;
-            if (it == null) { MessageBox.Show(this, "Import a video first, then select it in the list.", "LiteWall"); return; }
-            if (!File.Exists(it.Path)) { MessageBox.Show(this, "That file has been moved or deleted:\n" + it.Path, "LiteWall"); return; }
-            app.SetVideo(device, it.Path);
-            RefreshList();
+            if (target == "*") targetButton.Text = "All monitors";
+            else
+            {
+                var mon = Monitors().FirstOrDefault(x => x.Item1 == target);
+                targetButton.Text = mon != null ? mon.Item2.Split(' ')[0] + " " + mon.Item2.Split(' ')[1] : "All monitors";
+            }
+            fitButton.Text = app.S.Scale == "fit" ? "Fit" : app.S.Scale == "stretch" ? "Stretch" : "Fill";
+            soundButton.Text = app.S.Sound ? "Sound on" : "Sound off";
+            soundButton.Toggled = app.S.Sound;
+            soundButton.Invalidate();
+            pauseButton.Text = app.IsPaused ? "Resume" : "Pause";
         }
 
+        // ---------- adding videos
         void Import()
         {
             using (var ofd = new OpenFileDialog())
@@ -2922,13 +3840,9 @@ namespace LiteWall
         void AddFiles(IEnumerable<string> files)
         {
             string last = null;
-            foreach (var f in files) if (File.Exists(f) && TrayApp.IsVideo(f)) { app.AddToLibrary(f); last = f; }
-            RefreshList();
-            if (last != null)
-                for (int i = 0; i < list.Items.Count; i++)
-                    if (string.Equals(((Item)list.Items[i]).Path, Path.GetFullPath(last), StringComparison.OrdinalIgnoreCase)) { list.SelectedIndex = i; break; }
-            if (last != null && !app.Players.Any()) app.SetVideo("*", Path.GetFullPath(last));
-            RefreshList();
+            foreach (var f in files) if (File.Exists(f) && TrayApp.IsVideo(f)) { app.AddToLibrary(f); last = Path.GetFullPath(f); }
+            if (last != null && !app.Players.Any()) app.SetVideo("*", last);   // first video ever: straight onto the desktop
+            RefreshTiles();
         }
 
         void OnDragEnter(object sender, DragEventArgs e)
@@ -2940,6 +3854,14 @@ namespace LiteWall
         {
             var files = e.Data.GetData(DataFormats.FileDrop) as string[];
             if (files != null) AddFiles(files);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            loader.Dispose();
+            foreach (var t in tiles.Values) if (t.Thumb != null) { t.Thumb.Dispose(); t.Thumb = null; }
+            tiles.Clear();
+            base.OnFormClosed(e);
         }
     }
 
@@ -3025,7 +3947,7 @@ namespace LiteWall
             [PreserveSig] int _SetPosition();
             [PreserveSig] int _GetPosition();
             [PreserveSig] int _GetDuration();
-            [PreserveSig] int _SetRate();
+            [PreserveSig] int SetRate(float flRate);
             [PreserveSig] int _GetRate();
             [PreserveSig] int _GetSupportedRates();
             [PreserveSig] int _GetState();
@@ -3124,6 +4046,17 @@ namespace LiteWall
         }
 
         [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int value, int size);
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr h, string app, string idList);
+
+        public static void StyleDarkTitle(IntPtr h)
+        {
+            try { int on = 1; DwmSetWindowAttribute(h, 20, ref on, 4); } catch { }   // DWMWA_USE_IMMERSIVE_DARK_MODE
+        }
+
+        public static void UseDarkScrollbars(IntPtr h)
+        {
+            try { SetWindowTheme(h, "DarkMode_Explorer", null); } catch { }
+        }
         // Windows 11: rounded corners and a faint border on the glass panels (ignored on Windows 10).
         public static void StyleGlassWindow(IntPtr h)
         {

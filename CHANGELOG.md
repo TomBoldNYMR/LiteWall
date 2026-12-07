@@ -2,6 +2,14 @@
 
 Each release's notes on GitHub come from its section here.
 
+## 1.6.0
+
+- **A new library window.** Your videos now show as a dark gallery of preview pictures; click one to make it your wallpaper. The one playing is outlined in cyan, and hovering shows its name.
+- **Top bar:** Import, Folder, Search, Sort (name or date added), Refresh, Random and Options.
+- **Bottom bar:** choose the monitor, the fit (Fill / Fit / Stretch), sound on or off, Stop and Pause.
+- **Right-click a video** to set it on a particular monitor, show it in its folder, remove it, or **Edit settings**: give it a name, and set its own fit, crop focus (which part stays in view when Fill crops), playback speed (0.25x to 2x), sound and volume.
+- All other settings moved into the **Options** window.
+
 ## 1.5.4
 
 - **Updates now ask first with a Yes/No box** showing what's new, instead of a notification you had to click. Yes installs straight away; No asks again next time LiteWall starts.
