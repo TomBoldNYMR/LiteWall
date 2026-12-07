@@ -35,9 +35,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("LiteWall")]
 [assembly: System.Reflection.AssemblyProduct("LiteWall")]
-[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.4.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.4.0")]
+[assembly: System.Reflection.AssemblyVersion("1.4.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.4.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.4.1")]
 
 namespace LiteWall
 {
@@ -1458,7 +1458,18 @@ namespace LiteWall
             {
                 string r = (app.S.UpdateRepo ?? "").Trim().Trim('/');
                 if (r.Length > 0) return r;
-                return BakedRepo.StartsWith("__") ? null : BakedRepo;
+                if (!BakedRepo.StartsWith("__")) return BakedRepo;
+                // Backup: the installer records the repository in the registry.
+                try
+                {
+                    using (var k = Registry.CurrentUser.OpenSubKey(@"Software\LiteWall"))
+                    {
+                        string fromInstaller = k == null ? null : k.GetValue("UpdateRepo") as string;
+                        if (!string.IsNullOrEmpty(fromInstaller) && fromInstaller.Contains("/")) return fromInstaller.Trim().Trim('/');
+                    }
+                }
+                catch { }
+                return null;
             }
         }
         public bool Configured { get { return Repo != null; } }

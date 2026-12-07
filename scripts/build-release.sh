@@ -38,10 +38,19 @@ else
       build/LiteWall.cs
 fi
 
+# Never publish an exe that doesn't know where to look for updates.
+if [ -n "$REPO" ]; then
+  if ! strings -el build/LiteWall.exe | grep -qF "$REPO"; then
+    echo "ERROR: build/LiteWall.exe doesn't contain '$REPO', so its auto-updater would be off. Not publishing." >&2
+    exit 1
+  fi
+  echo "Checked: LiteWall.exe contains $REPO"
+fi
+
 cp LiteWall.ico build/
 cp installer/LiteWall.nsi build/
 SETUP="LiteWall-$VERSION-setup.exe"
-(cd build && makensis -DVERSION="$VERSION" LiteWall.nsi)
+(cd build && makensis -DVERSION="$VERSION" -DREPO="$REPO" LiteWall.nsi)
 
 SHA=$(sha256sum "dist/$SETUP" | cut -d' ' -f1)
 if [ -n "$REPO" ]; then

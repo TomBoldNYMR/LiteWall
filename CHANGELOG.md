@@ -2,6 +2,11 @@
 
 Each release's notes on GitHub come from its section here.
 
+## 1.4.1
+
+- **Fixed: automatic updates didn't turn on.** 1.3.1 and 1.4.0 were built without the GitHub address they check for updates, so they said "Updates aren't set up yet". Install this version once by hand; it updates itself from then on.
+- Releases are now checked before publishing and are refused if that address is missing, and the installer also records it as a backup.
+
 ## 1.4.0
 
 - **All your notes in one panel.** Instead of a separate panel per note, there's now one notes panel with ‹ and › arrows on its sides to flip between notes. The title shows which note you're on (for example NOTES 2 / 4).

@@ -55,17 +55,29 @@ jobs:
       - name: Compile LiteWall.exe with the .NET Framework compiler
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force prebuilt | Out-Null
+          $root = (Get-Location).Path
+          $dir  = Join-Path $root 'prebuilt'
+          $cs   = Join-Path $dir 'LiteWall.cs'
+          $exe  = Join-Path $dir 'LiteWall.exe'
+          $ico  = Join-Path $root 'LiteWall.ico'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+
           # Bake this repository into the auto-updater.
-          $src = (Get-Content -Raw -Encoding utf8 LiteWall.cs).Replace('__GITHUB_REPO__', $env:GITHUB_REPOSITORY)
-          Set-Content -NoNewline -Encoding utf8 -Path prebuilt/LiteWall.cs -Value $src
+          $repo = $env:GITHUB_REPOSITORY
+          if (-not $repo) { throw 'GITHUB_REPOSITORY is empty' }
+          $src = [IO.File]::ReadAllText((Join-Path $root 'LiteWall.cs'))
+          if (-not $src.Contains('__GITHUB_REPO__')) { throw 'placeholder __GITHUB_REPO__ not found in LiteWall.cs' }
+          $src = $src.Replace('__GITHUB_REPO__', $repo)
+          [IO.File]::WriteAllText($cs, $src, (New-Object Text.UTF8Encoding $false))
+          Select-String -Path $cs -Pattern 'const string BakedRepo' | ForEach-Object { "Baked: " + $_.Line.Trim() }
+
           $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
           & $csc /nologo /target:winexe /optimize+ /platform:anycpu /codepage:65001 `
-            /win32icon:LiteWall.ico /out:prebuilt/LiteWall.exe `
+            "/win32icon:$ico" "/out:$exe" `
             /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
-            prebuilt/LiteWall.cs
+            "$cs"
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          Get-Item prebuilt/LiteWall.exe | Format-List Name, Length
+          Get-Item $exe | Format-List FullName, Length
 
       - uses: actions/upload-artifact@v4
         with:

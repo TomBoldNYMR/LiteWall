@@ -11,6 +11,9 @@ Unicode true
 !ifndef VERSION
   !define VERSION "0.0.0"
 !endif
+!ifndef REPO
+  !define REPO ""
+!endif
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\LiteWall"
 
 Name "LiteWall"
@@ -55,6 +58,10 @@ Section "LiteWall"
   CreateShortcut "$SMPROGRAMS\LiteWall.lnk" "$INSTDIR\LiteWall.exe" "" "$INSTDIR\LiteWall.ico"
 
   WriteRegStr HKCU "Software\LiteWall" "InstallDir" "$INSTDIR"
+  !if "${REPO}" != ""
+    ; Where to look for updates (backup for the copy built into LiteWall.exe).
+    WriteRegStr HKCU "Software\LiteWall" "UpdateRepo" "${REPO}"
+  !endif
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "LiteWall"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "LiteWall"
