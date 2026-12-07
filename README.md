@@ -60,7 +60,7 @@ Your settings are saved in `%APPDATA%\LiteWall\settings.ini`. If something goes 
   - Click the circle to tick an item off. Ticked items are crossed out.
   - Right-click an item to edit or delete it.
   - **Clear done** removes all ticked items.
-- **Move and resize:** drag a panel by its title to move it. Drag its right or bottom edge, or the bottom-right corner, to resize it. LiteWall remembers each panel's place and size.
+- **Move and resize:** drag a panel by its title to move it. Drag its right or bottom edge, or the bottom-right corner, to resize it. LiteWall remembers each panel's place and size. The panels can't be dragged on top of each other: they stop at a small gap and line up neatly.
 - **Hover to show:** move the mouse away from that side of the screen and all the panels fade out. Move it back and they fade in. They stay visible while you're typing. You can turn this off with "Hide notes until I hover that side".
 - **Glass strength** in the library window controls how see-through the panels are.
 - The panels sit **just above the wallpaper and below every app**, and they stay put when you press Win+D.

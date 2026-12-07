@@ -35,9 +35,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("LiteWall")]
 [assembly: System.Reflection.AssemblyProduct("LiteWall")]
-[assembly: System.Reflection.AssemblyVersion("1.5.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.1.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.5.1")]
+[assembly: System.Reflection.AssemblyVersion("1.5.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.2.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.5.2")]
 
 namespace LiteWall
 {
@@ -894,6 +894,10 @@ namespace LiteWall
         public DateTime LastTyping = DateTime.MinValue;
         public bool Busy;                 // a menu or dialog is open, so don't fade away
         public event EventHandler Moved;  // after a drag or resize
+        // The other panels this one mustn't overlap while it's dragged or resized (set by the widget manager).
+        public Func<IEnumerable<Rectangle>> Obstacles;
+        Rectangle lastRect;      // where the panel was a moment ago during a drag
+        int dragGap, dragSnap;   // spacing kept from other panels, and how close counts as "snap"
 
         public GlassPanel(string titleText, Size size)
         {
@@ -975,6 +979,32 @@ namespace LiteWall
         // Drag the bottom or right edge (or the corner) to resize.
         protected override void WndProc(ref Message m)
         {
+            const int WM_ENTERSIZEMOVE = 0x0231, WM_MOVING = 0x0216, WM_SIZING = 0x0214;
+            if (m.Msg == WM_ENTERSIZEMOVE)
+            {
+                lastRect = Bounds;
+                dragGap = Scaled(10);
+                dragSnap = Scaled(14);
+            }
+            else if ((m.Msg == WM_MOVING || m.Msg == WM_SIZING) && Obstacles != null && m.LParam != IntPtr.Zero)
+            {
+                // Windows asks before every step of a drag; nudging its proposed rectangle here keeps the
+                // movement smooth while stopping the panel at a neat gap from the others.
+                var r = (Native.RECT)Marshal.PtrToStructure(m.LParam, typeof(Native.RECT));
+                var rect = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+                try
+                {
+                    var others = Obstacles().ToList();
+                    rect = m.Msg == WM_MOVING ? KeepApartMoving(rect, others) : KeepApartSizing(rect, others, m.WParam.ToInt32());
+                }
+                catch { }
+                r.Left = rect.Left; r.Top = rect.Top; r.Right = rect.Right; r.Bottom = rect.Bottom;
+                Marshal.StructureToPtr(r, m.LParam, false);
+                lastRect = rect;
+                base.WndProc(ref m);
+                m.Result = new IntPtr(1);
+                return;
+            }
             base.WndProc(ref m);
             if (m.Msg == 0x84 && m.Result.ToInt64() == 1)   // WM_NCHITTEST -> HTCLIENT
             {
@@ -986,6 +1016,80 @@ namespace LiteWall
                 else if (right) m.Result = new IntPtr(11);           // HTRIGHT
                 else if (bottom) m.Result = new IntPtr(15);          // HTBOTTOM
             }
+        }
+
+        // Moving: stop at the edge of any other panel (plus a gap) on the side we came from,
+        // so the panel slides along it instead of jumping over; then snap edges into line.
+        Rectangle KeepApartMoving(Rectangle rect, List<Rectangle> others)
+        {
+            for (int pass = 0; pass < 3; pass++)
+            {
+                bool changed = false;
+                foreach (var other in others)
+                {
+                    var o = Rectangle.Inflate(other, dragGap, dragGap);
+                    if (!rect.IntersectsWith(o)) continue;
+                    int? dy = null, dx = null;
+                    if (lastRect.Bottom <= o.Top) dy = o.Top - rect.Bottom;          // came from above
+                    else if (lastRect.Top >= o.Bottom) dy = o.Bottom - rect.Top;     // came from below
+                    if (lastRect.Right <= o.Left) dx = o.Left - rect.Right;          // came from the left
+                    else if (lastRect.Left >= o.Right) dx = o.Right - rect.Left;     // came from the right
+                    if (dx == null && dy == null)
+                    {
+                        // Already overlapping (shouldn't happen): push out the shortest way.
+                        int up = rect.Bottom - o.Top, down = o.Bottom - rect.Top, left = rect.Right - o.Left, right = o.Right - rect.Left;
+                        int min = Math.Min(Math.Min(up, down), Math.Min(left, right));
+                        if (min == up) dy = -up; else if (min == down) dy = down; else if (min == left) dx = -left; else dx = right;
+                    }
+                    if (dx != null && dy != null) { if (Math.Abs(dx.Value) < Math.Abs(dy.Value)) dy = null; else dx = null; }
+                    rect.Offset(dx ?? 0, dy ?? 0);
+                    changed = true;
+                }
+                if (!changed) break;
+            }
+            return Snap(rect, others);
+        }
+
+        // Gentle magnet: line edges up with a nearby panel and settle at exactly the standard gap.
+        Rectangle Snap(Rectangle rect, List<Rectangle> others)
+        {
+            foreach (var o in others)
+            {
+                bool stackedVertically = rect.Right > o.Left - dragSnap && rect.Left < o.Right + dragSnap;
+                bool sideBySide = rect.Bottom > o.Top - dragSnap && rect.Top < o.Bottom + dragSnap;
+                if (stackedVertically)
+                {
+                    if (Math.Abs(rect.Left - o.Left) <= dragSnap) rect.X = o.Left;
+                    else if (Math.Abs(rect.Right - o.Right) <= dragSnap) rect.X = o.Right - rect.Width;
+                    int above = o.Top - rect.Bottom, below = rect.Top - o.Bottom;
+                    if (above >= dragGap && above <= dragGap + dragSnap) rect.Y = o.Top - dragGap - rect.Height;
+                    else if (below >= dragGap && below <= dragGap + dragSnap) rect.Y = o.Bottom + dragGap;
+                }
+                if (sideBySide)
+                {
+                    if (Math.Abs(rect.Top - o.Top) <= dragSnap) rect.Y = o.Top;
+                    int left = o.Left - rect.Right, right = rect.Left - o.Right;
+                    if (left >= dragGap && left <= dragGap + dragSnap) rect.X = o.Left - dragGap - rect.Width;
+                    else if (right >= dragGap && right <= dragGap + dragSnap) rect.X = o.Right + dragGap;
+                }
+            }
+            return rect;
+        }
+
+        // Resizing (right edge, bottom edge or corner): stop the moving edge at the gap.
+        Rectangle KeepApartSizing(Rectangle rect, List<Rectangle> others, int edge)
+        {
+            bool bottom = edge == 6 || edge == 7 || edge == 8;   // WMSZ_BOTTOM, BOTTOMLEFT, BOTTOMRIGHT
+            bool right = edge == 2 || edge == 5 || edge == 8;    // WMSZ_RIGHT, TOPRIGHT, BOTTOMRIGHT
+            int minW = Math.Max(MinimumSize.Width, 1), minH = Math.Max(MinimumSize.Height, 1);
+            foreach (var other in others)
+            {
+                var o = Rectangle.Inflate(other, dragGap, dragGap);
+                if (!rect.IntersectsWith(o)) continue;
+                if (bottom && lastRect.Bottom <= o.Top) rect.Height = Math.Max(minH, o.Top - rect.Top);
+                else if (right && lastRect.Right <= o.Left) rect.Width = Math.Max(minW, o.Left - rect.Left);
+            }
+            return rect;
         }
 
         protected override void OnResizeEnd(EventArgs e)
@@ -1654,6 +1758,15 @@ namespace LiteWall
                 PlaceFromLayout(checklist, "list", DefaultChecklistSpot());
                 ShowPanel(checklist);
 
+                notes.Obstacles = delegate { return Others(notes); };
+                checklist.Obstacles = delegate { return Others(checklist); };
+                // An older layout may have them on top of each other: put the checklist under the notes.
+                if (Rectangle.Inflate(notes.Bounds, Gap, Gap).IntersectsWith(checklist.Bounds))
+                {
+                    checklist.Location = DefaultChecklistSpot();
+                    SaveLayout();
+                }
+
                 // Show everything briefly at start so you know where it is, then it fades.
                 RevealFor(2);
                 fadeTimer.Start();
@@ -1679,6 +1792,11 @@ namespace LiteWall
         {
             if (notes != null) yield return notes;
             if (checklist != null) yield return checklist;
+        }
+
+        IEnumerable<Rectangle> Others(GlassPanel me)
+        {
+            return Panels().Where(p => p != me && !p.IsDisposed).Select(p => p.Bounds).ToList();
         }
 
         void ShowPanel(GlassPanel p)

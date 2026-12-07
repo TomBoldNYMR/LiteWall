@@ -2,6 +2,12 @@
 
 Each release's notes on GitHub come from its section here.
 
+## 1.5.2
+
+- **The notes and checklist panels no longer overlap.** Dragging one into the other stops it at a small, even gap, and you can keep sliding it along the edge. Resizing stops at the other panel too.
+- A gentle snap lines the panels' edges up and evens out the gap when you bring them close.
+- If a saved layout had them overlapping, the checklist is moved under the notes.
+
 ## 1.5.1
 
 - **Fixed: "Windows cannot find ...LiteWall.exe" after an update** when LiteWall is installed somewhere other than the default folder. Updates now install into the folder LiteWall is running from, and the installer restarts it from there.
