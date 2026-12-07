@@ -20,17 +20,23 @@ fi
 rm -rf build dist
 mkdir -p build dist
 
-# Bake the GitHub repository into the updater so this build knows where to look for updates.
-if [ -n "$REPO" ]; then
-  sed "s#__GITHUB_REPO__#$REPO#" LiteWall.cs > build/LiteWall.cs
+if [ -n "${PREBUILT_EXE:-}" ]; then
+  # Releases: LiteWall.exe was compiled on Windows with the .NET Framework compiler
+  # (the same one build.bat uses), with the repository already baked in.
+  cp "$PREBUILT_EXE" build/LiteWall.exe
 else
-  echo "Note: GITHUB_REPOSITORY isn't set, so this build's auto-updater stays off." >&2
-  cp LiteWall.cs build/LiteWall.cs
+  # Local test builds on Linux use Mono's compiler.
+  # Bake the GitHub repository into the updater so this build knows where to look for updates.
+  if [ -n "$REPO" ]; then
+    sed "s#__GITHUB_REPO__#$REPO#" LiteWall.cs > build/LiteWall.cs
+  else
+    echo "Note: GITHUB_REPOSITORY isn't set, so this build's auto-updater stays off." >&2
+    cp LiteWall.cs build/LiteWall.cs
+  fi
+  mcs -langversion:5 -target:winexe -optimize+ -win32icon:LiteWall.ico -out:build/LiteWall.exe \
+      -r:System.dll -r:System.Core.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll \
+      build/LiteWall.cs
 fi
-
-mcs -langversion:5 -target:winexe -optimize+ -win32icon:LiteWall.ico -out:build/LiteWall.exe \
-    -r:System.dll -r:System.Core.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll \
-    build/LiteWall.cs
 
 cp LiteWall.ico build/
 cp installer/LiteWall.nsi build/

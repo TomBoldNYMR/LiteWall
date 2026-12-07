@@ -10,7 +10,7 @@ if not exist "%CSC%" (
   exit /b 1
 )
 
-"%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /win32icon:LiteWall.ico /out:LiteWall.exe ^
+"%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /codepage:65001 /win32icon:LiteWall.ico /out:LiteWall.exe ^
   /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll ^
   LiteWall.cs
 

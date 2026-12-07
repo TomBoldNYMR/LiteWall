@@ -2,6 +2,12 @@
 
 Each release's notes on GitHub come from its section here.
 
+## 1.3.1
+
+- Releases are now compiled on Windows with the same Microsoft compiler that `build.bat` uses, to fix 1.3.0 closing a few seconds after it started.
+- If anything ever goes wrong, LiteWall now writes the full details to `%APPDATA%\LiteWall\litewall.log` instead of closing silently.
+- The × on sticky notes now shows correctly on every PC.
+
 ## 1.3.0
 
 - **Multiple sticky notes.** Every note has **+** (new note) and **×** (delete) in its title bar. Drag a note by its title; drag its right or bottom edge to resize. Deleted notes are kept in `notes\deleted`.

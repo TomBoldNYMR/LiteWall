@@ -35,9 +35,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("LiteWall")]
 [assembly: System.Reflection.AssemblyProduct("LiteWall")]
-[assembly: System.Reflection.AssemblyVersion("1.3.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.3.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.1")]
 
 namespace LiteWall
 {
@@ -47,6 +47,14 @@ namespace LiteWall
         [STAThread]
         static void Main(string[] args)
         {
+            // Anything that goes wrong gets written to %APPDATA%\LiteWall\litewall.log with the full details.
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e) { LiteLog.Crash("UI thread", e.Exception); };
+            AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e)
+            {
+                LiteLog.Crash(e.IsTerminating ? "background thread (LiteWall had to close)" : "background thread", e.ExceptionObject as Exception);
+            };
+
             Native.MakeDpiAware();
 
             bool created;
@@ -60,7 +68,9 @@ namespace LiteWall
                 }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
+                LiteLog.Write("LiteWall " + Updater.VersionText + " starting (" + (IntPtr.Size * 8) + "-bit, " + Environment.OSVersion.VersionString + ", .NET " + Environment.Version + ")");
                 Application.Run(new TrayApp(args));
+                LiteLog.Write("LiteWall closed normally.");
             }
         }
     }
@@ -398,11 +408,15 @@ namespace LiteWall
         bool mute;
         bool wantPause;
         bool ready;
+        bool loggedLoop;
         public volatile bool Faulted;
+
+        readonly string url;
 
         public MfPlayer(Form host, string url, Settings s)
         {
             this.host = host;
+            this.url = url;
             scale = s.Scale;
             vol = Math.Max(0, Math.Min(100, s.Volume)) / 100f;
             mute = !s.Sound;
@@ -435,6 +449,7 @@ namespace LiteWall
             {
                 if (type == Mf.EVENT_MEDIAITEM_SET)
                 {
+                    LiteLog.Write("Video opened: " + Path.GetFileName(url));
                     player.SetMute(mute);
                     player.SetVolume(vol);
                     ApplyScale();
@@ -444,11 +459,12 @@ namespace LiteWall
                 }
                 else // PLAYBACK_ENDED -> loop
                 {
+                    if (!loggedLoop) { loggedLoop = true; LiteLog.Write("Video reached its end, looping."); }
                     player.Play();
                     if (wantPause) player.Pause();
                 }
             }
-            catch { }
+            catch (Exception ex) { LiteLog.Crash("video event", ex); }
         }
 
         void ApplyScale()
@@ -503,15 +519,27 @@ namespace LiteWall
     static class LiteLog
     {
         static readonly object gate = new object();
+        static string LogPath { get { return Path.Combine(Settings.Dir, "litewall.log"); } }
+
         public static void Write(string msg)
         {
             try
             {
                 lock (gate)
-                    File.AppendAllText(Path.Combine(Settings.Dir, "litewall.log"),
-                        DateTime.Now.ToString("s") + "  " + msg + Environment.NewLine);
+                {
+                    Directory.CreateDirectory(Settings.Dir);
+                    // Keep the log small: start a fresh one once it passes 512 KB.
+                    var fi = new FileInfo(LogPath);
+                    if (fi.Exists && fi.Length > 512 * 1024) File.Delete(LogPath);
+                    File.AppendAllText(LogPath, DateTime.Now.ToString("s") + "  " + msg + Environment.NewLine);
+                }
             }
             catch { }
+        }
+
+        public static void Crash(string where, Exception ex)
+        {
+            Write("ERROR on " + where + ": " + (ex != null ? ex.ToString() : "(no details)"));
         }
     }
 
@@ -772,7 +800,7 @@ namespace LiteWall
         {
             Id = id;
             AddHeaderButton("+", "New sticky note", delegate { if (NewNoteRequested != null) NewNoteRequested(this, EventArgs.Empty); });
-            AddHeaderButton("×", "Delete this note", delegate { if (DeleteRequested != null) DeleteRequested(this, EventArgs.Empty); });
+            AddHeaderButton("\u00D7", "Delete this note", delegate { if (DeleteRequested != null) DeleteRequested(this, EventArgs.Empty); });
 
             box = new TextBox
             {

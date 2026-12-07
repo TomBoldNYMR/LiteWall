@@ -1,12 +1,12 @@
 # Builds LiteWall and publishes a GitHub release.
 #
-# Two ways to run it:
-#   * Click "Run workflow" on the Actions tab (recommended) - it reads the version
-#     from LiteWall.cs, builds, and creates the matching release and tag.
-#   * Or push a version tag like v1.3.1 (if your account is allowed to push tags).
+# Run it from the Actions tab ("Run workflow"): it reads the version from LiteWall.cs,
+# builds, and creates the matching release and tag. Pushing a tag like v1.3.1 also works
+# for accounts that are allowed to push tags.
 #
-# Either way the release carries the setup .exe and latest.json, which installed
-# copies of LiteWall check every few hours to update themselves.
+# 1. On Windows: compile LiteWall.exe with the .NET Framework compiler (same as build.bat).
+# 2. On Linux: wrap it in the NSIS installer, write latest.json, publish the release.
+# Installed copies of LiteWall read latest.json every few hours to update themselves.
 name: Release
 
 on:
@@ -18,18 +18,49 @@ permissions:
   contents: write   # lets the workflow create the tag and release
 
 jobs:
+  build-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile LiteWall.exe with the .NET Framework compiler
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force prebuilt | Out-Null
+          # Bake this repository into the auto-updater.
+          $src = (Get-Content -Raw -Encoding utf8 LiteWall.cs).Replace('__GITHUB_REPO__', $env:GITHUB_REPOSITORY)
+          Set-Content -NoNewline -Encoding utf8 -Path prebuilt/LiteWall.cs -Value $src
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          & $csc /nologo /target:winexe /optimize+ /platform:anycpu /codepage:65001 `
+            /win32icon:LiteWall.ico /out:prebuilt/LiteWall.exe `
+            /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
+            prebuilt/LiteWall.cs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-Item prebuilt/LiteWall.exe | Format-List Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: litewall-exe
+          path: prebuilt/LiteWall.exe
+
   release:
+    needs: build-exe
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build tools (C# compiler + installer builder)
+      - uses: actions/download-artifact@v4
+        with:
+          name: litewall-exe
+          path: prebuilt
+
+      - name: Install the installer builder (NSIS)
         run: |
           sudo apt-get update
-          sudo apt-get install -y mono-mcs libmono-system-windows-forms4.0-cil nsis
+          sudo apt-get install -y nsis
 
-      - name: Build LiteWall.exe and the installer
-        run: bash scripts/build-release.sh
+      - name: Build the installer and latest.json
+        run: PREBUILT_EXE=prebuilt/LiteWall.exe bash scripts/build-release.sh
 
       - name: Work out the version and tag
         id: v
