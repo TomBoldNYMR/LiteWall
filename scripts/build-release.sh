@@ -51,6 +51,11 @@ fi
 
 cp LiteWall.ico build/
 cp installer/LiteWall.nsi build/
+# The C++ video player, built on Windows with Visual C++ (releases only).
+if [ -n "${PREBUILT_PLAYER:-}" ]; then
+  cp "$PREBUILT_PLAYER" build/LiteWallPlayer.exe
+  echo "Including LiteWallPlayer.exe"
+fi
 SETUP="LiteWall-$VERSION-setup.exe"
 (cd build && makensis -DVERSION="$VERSION" -DREPO="$REPO" LiteWall.nsi)
 

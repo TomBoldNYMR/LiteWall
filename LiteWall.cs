@@ -35,9 +35,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("LiteWall")]
 [assembly: System.Reflection.AssemblyProduct("LiteWall")]
-[assembly: System.Reflection.AssemblyVersion("1.9.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.9.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.9.0")]
+[assembly: System.Reflection.AssemblyVersion("1.10.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.10.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.10.0")]
 
 namespace LiteWall
 {
@@ -110,6 +110,7 @@ namespace LiteWall
         public bool PauseBattery = true;
         public string DesktopMode = "auto";    // auto | classic | modern  (modern = Win11 24H2+ layout)
         public bool SharedDecoder = true;      // decode each video once for all the screens showing it
+        public bool NativePlayer = false;      // play the video with LiteWallPlayer.exe (C++) instead of inside LiteWall
         public bool ModernLayered = false;     // 24H2: layered host. Off by default - the video renderer and
                                                // layered windows don't mix well. Only try 1 if nothing shows.
         // Desktop widgets
@@ -187,6 +188,7 @@ namespace LiteWall
                         case "desktopmode": s.DesktopMode = v.ToLowerInvariant(); break;
                         case "modernlayered": s.ModernLayered = v == "1"; break;
                         case "shareddecoder": s.SharedDecoder = v == "1"; break;
+                        case "nativeplayer": s.NativePlayer = v == "1"; break;
                         case "showclock": s.ShowClock = v == "1"; break;
                         case "clockstyle": s.ClockStyle = v.ToLowerInvariant(); break;
                         case "clockcorner": s.ClockCorner = v.ToLowerInvariant(); break;
@@ -228,6 +230,8 @@ namespace LiteWall
                 sb.AppendLine("PauseBattery=" + (PauseBattery ? "1" : "0"));
                 sb.AppendLine("# SharedDecoder: 1 = decode each video once for all screens (lighter), 0 = once per screen");
                 sb.AppendLine("SharedDecoder=" + (SharedDecoder ? "1" : "0"));
+                sb.AppendLine("# NativePlayer: 1 = play the video with the C++ player (LiteWallPlayer.exe), test");
+                sb.AppendLine("NativePlayer=" + (NativePlayer ? "1" : "0"));
                 sb.AppendLine("# DesktopMode: auto | classic | modern (try changing this if the video doesn't show)");
                 sb.AppendLine("DesktopMode=" + DesktopMode);
                 sb.AppendLine("# ModernLayered: only set to 1 if, in modern mode, nothing appears at all.");
@@ -3910,6 +3914,17 @@ namespace LiteWall
         {
             StopAll();
 
+            if (UseNative)
+            {
+                // The C++ player does the video; it reads the same settings, so save them first.
+                S.Save();
+                Stills.Update(Wanted());
+                EnsureNative();
+                UpdateTrayText();
+                return;
+            }
+            StopNative();
+
             var wanted = new List<Tuple<Screen, string>>();
             foreach (var sc in Screen.AllScreens)
             {
@@ -3967,6 +3982,123 @@ namespace LiteWall
             Watch();
         }
 
+        // ---------- the C++ player (LiteWallPlayer.exe)
+        // LiteWall starts it, tells it to re-read the settings or pause, and closes it. If it stops with an error,
+        // LiteWall plays the video itself again for the rest of the session.
+        Process native;
+        bool nativeFailed, nativeStopping, nativePauseSent;
+        const int WM_PLAYER_RELOAD = 0x8001, WM_PLAYER_PAUSE = 0x8002, WM_PLAYER_CLOSE = 0x8003;
+
+        public static string NativePath { get { return Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "LiteWallPlayer.exe"); } }
+        public static bool NativePlayerInstalled { get { return File.Exists(NativePath); } }
+        bool UseNative { get { return S.NativePlayer && !nativeFailed && NativePlayerInstalled; } }
+        bool NativeRunning { get { try { return native != null && !native.HasExited; } catch { return false; } } }
+
+        List<Tuple<Rectangle, string>> Wanted()
+        {
+            var list = new List<Tuple<Rectangle, string>>();
+            foreach (var sc in Screen.AllScreens)
+            {
+                string v = S.VideoFor(sc.DeviceName);
+                if (v != null && File.Exists(v)) list.Add(Tuple.Create(sc.Bounds, v));
+            }
+            return list;
+        }
+
+        static IntPtr NativeWindow() { return Native.FindWindow("LiteWallPlayerControl", null); }
+
+        void EnsureNative()
+        {
+            if (NativeRunning)
+            {
+                Native.PostMessage(NativeWindow(), WM_PLAYER_RELOAD, IntPtr.Zero, IntPtr.Zero);
+                return;
+            }
+            // A player left over from before an update closes itself when it notices; ask it to go now.
+            foreach (var old in Process.GetProcessesByName("LiteWallPlayer"))
+            {
+                try
+                {
+                    Native.PostMessage(NativeWindow(), WM_PLAYER_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                    if (!old.WaitForExit(3000)) old.Kill();
+                }
+                catch { }
+            }
+            try
+            {
+                native = Process.Start(new ProcessStartInfo(NativePath, "--parent " + Process.GetCurrentProcess().Id) { UseShellExecute = false });
+                nativeStopping = false;
+                nativePauseSent = false;
+                LiteLog.Write("Started the C++ video player.");
+            }
+            catch (Exception ex)
+            {
+                LiteLog.Write("The C++ video player couldn't start (" + ex.Message + "); LiteWall is playing the video itself.");
+                nativeFailed = true;
+                native = null;
+                ScheduleRebuild(500);
+            }
+        }
+
+        string NativeMemory()
+        {
+            try
+            {
+                if (!NativeRunning) return "";
+                native.Refresh();
+                return "; C++ player: " + (native.PrivateMemorySize64 / 1048576) + " MB private, " + (native.WorkingSet64 / 1048576) + " MB in RAM";
+            }
+            catch { return ""; }
+        }
+
+        void StopNative()
+        {
+            if (native == null) return;
+            nativeStopping = true;
+            try
+            {
+                if (!native.HasExited)
+                {
+                    Native.PostMessage(NativeWindow(), WM_PLAYER_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                    if (!native.WaitForExit(3000)) native.Kill();
+                }
+            }
+            catch { }
+            try { native.Dispose(); } catch { }
+            native = null;
+        }
+
+        // Called every 1.5 s while the C++ player is in charge.
+        void WatchNative()
+        {
+            if (native == null) return;
+            bool exited;
+            try { exited = native.HasExited; } catch { exited = true; }
+            if (exited)
+            {
+                int code = -1;
+                try { code = native.ExitCode; } catch { }
+                try { native.Dispose(); } catch { }
+                native = null;
+                if (nativeStopping) return;
+                nativeFailed = true;
+                LiteLog.Write("The C++ video player stopped" + (code == 3 ? " after the video kept failing" : code == 2 ? " because it couldn't find the desktop" : " unexpectedly (code " + code + ")")
+                    + "; LiteWall is playing the video itself for the rest of this session.");
+                Rebuild();
+                return;
+            }
+            if (manualPause != nativePauseSent)
+            {
+                if (Native.PostMessage(NativeWindow(), WM_PLAYER_PAUSE, new IntPtr(manualPause ? 1 : 0), IntPtr.Zero)) nativePauseSent = manualPause;
+            }
+        }
+
+        public void NativeSwitched()
+        {
+            nativeFailed = false;
+            Rebuild();
+        }
+
         // Decoders shared between screens. sharedFailed switches back to one player per screen for this session.
         readonly List<SharedVideo> sharedVideos = new List<SharedVideo>();
         bool sharedFailed;
@@ -3990,6 +4122,7 @@ namespace LiteWall
         // Runs every 1.5s: decides which monitors should be paused, and restarts a faulted one.
         void Watch()
         {
+            if (native != null) { WatchNative(); return; }
             if (players.Count == 0) return;
 
             if (players.Any(p => !p.Alive)) { ScheduleRebuild(2000); return; }
@@ -4226,7 +4359,7 @@ namespace LiteWall
                 bool anyPaused = players.Any(p => p.PausedState == true);
                 LiteLog.Write("Resources: " + (me.PrivateMemorySize64 / 1048576) + " MB private, " + (me.WorkingSet64 / 1048576) + " MB in RAM" + disk
                     + ", " + players.Count + " video(s)" + (manualPause || anyPaused ? " (paused)" : "") + ", running " + Math.Round((DateTime.Now - me.StartTime).TotalMinutes) + " min"
-                    + string.Concat(sharedVideos.Select(v => "; shared video: " + v.Stats())));
+                    + string.Concat(sharedVideos.Select(v => "; shared video: " + v.Stats())) + NativeMemory());
             }
             catch (Exception ex) { LiteLog.Write("Resource check failed: " + ex.Message); }
         }
@@ -4234,24 +4367,27 @@ namespace LiteWall
         public void RefreshStills()
         {
             if (Stills == null) return;
-            Stills.Update(players.Select(p => Tuple.Create(p.Bounds, p.VideoPath)).ToList());
+            Stills.Update(native != null ? Wanted() : players.Select(p => Tuple.Create(p.Bounds, p.VideoPath)).ToList());
         }
 
         public void SetVideoSettings(string path, VideoSettings v)
         {
             VideoSettingsStore.Set(path, v);
+            if (native != null) { ScheduleRebuild(300); return; }
             // Restart anything showing this video so speed/crop/sound take effect.
             if (players.Any(p => string.Equals(p.VideoPath, path, StringComparison.OrdinalIgnoreCase))) Rebuild();
         }
 
         public void ApplySound()
         {
+            if (native != null) { S.Save(); ScheduleRebuild(400); return; }
             foreach (var p in players) { var o = PlaybackFor(p.VideoPath); p.SetSound(!o.Mute, o.Volume); }
             S.Save();
         }
 
         public void ApplyVolume()
         {
+            if (native != null) { S.Save(); ScheduleRebuild(400); return; }
             foreach (var p in players) p.SetVolume(PlaybackFor(p.VideoPath).Volume);
             S.Save();
         }
@@ -4259,6 +4395,7 @@ namespace LiteWall
         public void ApplyScale()
         {
             S.Save();
+            if (native != null) { ScheduleRebuild(300); return; }
             // Switching to or from Stretch changes which player a screen needs.
             if (players.Any(p => p.IsShared != WantsShared(PlaybackFor(p.VideoPath)))) { Rebuild(); return; }
             foreach (var p in players) p.SetScale(PlaybackFor(p.VideoPath).Scale);
@@ -4267,7 +4404,7 @@ namespace LiteWall
         // The shared decoder always keeps the picture's shape, so Stretch uses one player per screen.
         bool WantsShared(PlaybackOptions o) { return S.SharedDecoder && !sharedFailed && o.Scale != "stretch"; }
 
-        public void ApplyPauseRules() { S.Save(); Watch(); }
+        public void ApplyPauseRules() { S.Save(); if (native != null) ScheduleRebuild(300); else Watch(); }
 
         void OnDisplayChanged(object sender, EventArgs e) { widgetsDirty = true; ScheduleRebuild(1500); }
 
@@ -4382,6 +4519,7 @@ namespace LiteWall
         {
             string t;
             if (optimising != null) t = "LiteWall - optimising " + DisplayName(optimising) + " " + optimiseProgress + "%";
+            else if (native != null) t = manualPause ? "LiteWall - paused" : "LiteWall - playing (C++ player)";
             else if (players.Count == 0) t = "LiteWall - no video set";
             else if (manualPause) t = "LiteWall - paused";
             else t = "LiteWall - playing on " + players.Count + " monitor" + (players.Count == 1 ? "" : "s");
@@ -4420,6 +4558,7 @@ namespace LiteWall
             if (library != null && !library.IsDisposed) library.Close();
             if (Widgets != null) Widgets.Dispose();
             StopAll();
+            StopNative();
             Mf.Shutdown();
             if (!forUpdate && Stills != null) Stills.RestoreAll();
             Desktop.RefreshWallpaper();
@@ -5214,6 +5353,8 @@ namespace LiteWall
                 if (v) app.RefreshStills(); else app.Stills.RestoreAll();
             });
             Check("Decode each video once for all screens (lighter)", app.S.SharedDecoder, v => { app.S.SharedDecoder = v; app.S.Save(); app.Rebuild(); });
+            if (TrayApp.NativePlayerInstalled)
+                Check("Use the new C++ video player (test, lightest)", app.S.NativePlayer, v => { app.S.NativePlayer = v; app.S.Save(); app.NativeSwitched(); });
             Check("Check for updates automatically", app.S.AutoUpdate, v => { app.S.AutoUpdate = v; app.S.Save(); });
             Info("LiteWall " + Updater.VersionText + (app.Updates != null && app.Updates.Configured ? "  \u00B7  updates from " + app.Updates.Repo : ""));
             ButtonRow(new DarkButton("Check for updates"), delegate { app.Updates.Check(true); }, null, null);
@@ -5703,6 +5844,7 @@ namespace LiteWall
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string name);
+        [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string name);
         [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
         [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr l);

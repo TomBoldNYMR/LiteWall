@@ -77,10 +77,14 @@ Section "LiteWall"
   ; it's gone so its file isn't locked. Ignored if it isn't running.
   Sleep 1500
   nsExec::Exec 'taskkill /im LiteWall.exe /f'
+  nsExec::Exec 'taskkill /im LiteWallPlayer.exe /f'
   Sleep 500
 
   File "LiteWall.exe"
   File "LiteWall.ico"
+  !if /FileExists "LiteWallPlayer.exe"
+    File "LiteWallPlayer.exe"   ; the C++ video player (optional, switched on in Options)
+  !endif
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   CreateShortcut "$SMPROGRAMS\LiteWall.lnk" "$INSTDIR\LiteWall.exe" "" "$INSTDIR\LiteWall.ico"
@@ -107,12 +111,14 @@ SectionEnd
 
 Section "Uninstall"
   nsExec::Exec 'taskkill /im LiteWall.exe /f'
+  nsExec::Exec 'taskkill /im LiteWallPlayer.exe /f'
   Sleep 500
   ; Put back the wallpaper LiteWall replaced with a still of the video, and remove the sign-in task.
   ExecWait '"$INSTDIR\LiteWall.exe" --restore-wallpaper'
   ReadEnvStr $1 USERNAME
   nsExec::Exec 'schtasks /delete /tn "LiteWall - $1" /f'
   Delete "$INSTDIR\LiteWall.exe"
+  Delete "$INSTDIR\LiteWallPlayer.exe"
   Delete "$INSTDIR\LiteWall.ico"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"

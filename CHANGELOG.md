@@ -2,6 +2,11 @@
 
 Each release's notes on GitHub come from its section here.
 
+## 1.10.0
+- New: a C++ video player (LiteWallPlayer.exe), the first part of rewriting LiteWall in C++. Try it under Options > General > "Use the new C++ video player". It plays your wallpaper with the shared decoder and smooth looping, using less memory and CPU than the player inside LiteWall.
+- If the C++ player has a problem, LiteWall notices within seconds and plays the video itself again, so the wallpaper keeps going. Nothing to reinstall either way.
+- The log shows the C++ player's memory alongside LiteWall's.
+
 ## 1.9.0
 - Smooth looping: the video no longer stutters when it starts again. A second decoder waits at the start of the video and takes over on the exact frame the first one finishes, while the first rewinds out of sight. (This needs "Decode each video once for all screens", which is on by default.)
 - The log records how many loops were seamless and the longest pause between frames.
