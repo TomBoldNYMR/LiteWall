@@ -2,6 +2,11 @@
 
 Each release's notes on GitHub come from its section here.
 
+## 1.8.1
+- Fixes the wallpaper showing a still picture instead of playing on some Windows 11 desktops (those where LiteWall uses a "layered" window). The shared decoder now draws into those windows in a way they update properly.
+- Screens of the same size now share one scaled picture, so the video is scaled once instead of once per screen.
+- The log now also records how many frames the shared decoder has shown.
+
 ## 1.8.0
 - Much lighter on more than one screen: LiteWall now decodes each video once and shows it on every screen that uses it, instead of decoding it once per screen. Sound plays once too.
 - If your graphics driver can't do this, LiteWall goes back to one player per screen by itself. You can also turn it off under Options > General > "Decode each video once for all screens".

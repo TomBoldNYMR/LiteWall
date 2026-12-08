@@ -63,6 +63,11 @@ namespace LiteWall
                 SharedVideo.SelfTest(args[1], args[2]);
                 return;
             }
+            if (args.Length >= 3 && string.Equals(args[0], "--desktop-test", StringComparison.OrdinalIgnoreCase))
+            {
+                SharedVideo.DesktopTest(args[1], args[2]);
+                return;
+            }
 
             // Used by the uninstaller: put the original wallpaper back and quit.
             if (args.Any(a => string.Equals(a, "--restore-wallpaper", StringComparison.OrdinalIgnoreCase)))
@@ -820,7 +825,7 @@ namespace LiteWall
         class Target
         {
             public object Owner;
-            public IntPtr Swap, Tex, Rtv;
+            public IntPtr Hwnd, Swap, Tex, Rtv, Surface;   // Surface set = draw with GDI (layered windows)
             public int W, H;
             public volatile bool Paused;
             public bool Drawn;
@@ -839,7 +844,13 @@ namespace LiteWall
         volatile bool stop, enginePaused = true, started;
         volatile int videoW, videoH, aspX, aspY, screenCount;
         public volatile bool Faulted;
-        public volatile int Frames, Loops;
+        public volatile int Frames, Loops, PresentOk, PresentOccluded, PresentOther, LastPresentHr;
+
+        public string Stats()
+        {
+            return Frames + " frames; presents ok " + PresentOk + ", occluded " + PresentOccluded + ", other " + PresentOther
+                + (PresentOther > 0 ? " (last 0x" + LastPresentHr.ToString("X8") + ")" : "");
+        }
         DateTime openedAt;
         long fileBytes;
         bool loggedLoop;
@@ -936,11 +947,44 @@ namespace LiteWall
         public int ScreenCount { get { return screenCount; } }
 
         // One screen's window. Call on the UI thread, before Begin.
-        public void AddTarget(object owner, IntPtr hwnd)
+        public void AddTarget(object owner, IntPtr hwnd) { AddTarget(owner, hwnd, null); }
+
+        // gdi: null = decide from the window (layered windows only update through GDI).
+        public void AddTarget(object owner, IntPtr hwnd, bool? gdi)
         {
             D3.RECT rc;
             D3.GetClientRect(hwnd, out rc);
             int w = Math.Max(1, rc.Right - rc.Left), h = Math.Max(1, rc.Bottom - rc.Top);
+            bool useGdi = gdi ?? (Native.GetWindowLong(hwnd, Native.GWL_EXSTYLE).ToInt64() & Native.WS_EX_LAYERED) != 0;
+            if (useGdi)
+            {
+                // A texture Windows can hand to GDI; each frame is copied into the window with BitBlt.
+                var td = new D3.Texture2DDesc { Width = (uint)w, Height = (uint)h, MipLevels = 1, ArraySize = 1, Format = D3.BGRA,
+                    SampleCount = 1, Usage = 0, BindFlags = 0x20, MiscFlags = 0x200 };
+                IntPtr gtex, surf;
+                lock (gate)
+                {
+                    // Screens of the same size show the same picture, so they share one texture: decoded and scaled once.
+                    var twin = targets.FirstOrDefault(x => x.Surface != IntPtr.Zero && x.W == w && x.H == h);
+                    if (twin != null)
+                    {
+                        Marshal.AddRef(twin.Tex); Marshal.AddRef(twin.Surface);
+                        targets.Add(new Target { Owner = owner, Hwnd = hwnd, Tex = twin.Tex, Surface = twin.Surface, W = w, H = h });
+                        screenCount = targets.Count;
+                        return;
+                    }
+                }
+                D3.Check(D3.Fn<D3.CreateTexture>(device, 5)(device, ref td, IntPtr.Zero, out gtex), "CreateTexture2D (GDI)");
+                var sid = D3.IID_IDXGISurface1;
+                int qhr = Marshal.QueryInterface(gtex, ref sid, out surf);
+                if (qhr < 0) { Marshal.Release(gtex); D3.Check(qhr, "IDXGISurface1"); }
+                lock (gate)
+                {
+                    targets.Add(new Target { Owner = owner, Hwnd = hwnd, Tex = gtex, Surface = surf, W = w, H = h });
+                    screenCount = targets.Count;
+                }
+                return;
+            }
             var desc = new D3.SwapChainDesc
             {
                 Width = (uint)w, Height = (uint)h, Format = D3.BGRA, SampleCount = 1,
@@ -955,7 +999,7 @@ namespace LiteWall
             if (present == null) present = D3.Fn<D3.UintUint>(swap, 8);
             lock (gate)
             {
-                targets.Add(new Target { Owner = owner, Swap = swap, Tex = tex, W = w, H = h });
+                targets.Add(new Target { Owner = owner, Hwnd = hwnd, Swap = swap, Tex = tex, W = w, H = h });
                 screenCount = targets.Count;
             }
         }
@@ -1055,6 +1099,7 @@ namespace LiteWall
             // Look for a new frame about every millisecond while a video plays (each look is very cheap).
             // Tested on Windows: waiting for each screen refresh, or napping between frames, drops frames.
             D3.timeBeginPeriod(1);
+            var done = new HashSet<IntPtr>();
             var src = new D3.NRect();
             var dst = new D3.RECT();
             var border = new D3.MFARGB { A = 255 };
@@ -1069,14 +1114,24 @@ namespace LiteWall
 
                     Target[] list;
                     lock (gate) list = targets.ToArray();
+                    done.Clear();
                     foreach (var t in list)
                     {
                         if (t.Paused && t.Drawn) continue;
-                        bool bars = Rects(t, ref src, ref dst);
-                        if (bars) Clear(t);
-                        int hr = transfer(engine, t.Tex, ref src, ref dst, ref border);
-                        if (hr < 0) { Fault("TransferVideoFrame 0x" + hr.ToString("X8")); break; }
+                        if (!done.Contains(t.Tex))
+                        {
+                            bool bars = Rects(t, ref src, ref dst);
+                            if (bars) Clear(t);
+                            int thr = transfer(engine, t.Tex, ref src, ref dst, ref border);
+                            if (thr < 0) { Fault("TransferVideoFrame 0x" + thr.ToString("X8")); break; }
+                            done.Add(t.Tex);
+                        }
+                        int hr;
+                        if (t.Surface != IntPtr.Zero) { hr = Blit(t); if (hr < 0) { PresentOther++; LastPresentHr = hr; } else PresentOk++; t.Drawn = true; continue; }
                         hr = present(t.Swap, 0, 0);
+                        if (hr == 0) PresentOk++;
+                        else if (hr == 0x087A0001) PresentOccluded++;
+                        else { PresentOther++; LastPresentHr = hr; }
                         if (hr == unchecked((int)0x887A0005) || hr == unchecked((int)0x887A0007)) { Fault("the graphics device was reset"); break; }
                         t.Drawn = true;
                     }
@@ -1131,6 +1186,26 @@ namespace LiteWall
             return false;
         }
 
+        D3.GetDcFn surfGetDc;
+        D3.PtrArg surfReleaseDc;
+
+        int Blit(Target t)
+        {
+            if (surfGetDc == null) { surfGetDc = D3.Fn<D3.GetDcFn>(t.Surface, 11); surfReleaseDc = D3.Fn<D3.PtrArg>(t.Surface, 12); }
+            IntPtr src;
+            int hr = surfGetDc(t.Surface, 0, out src);
+            if (hr < 0) return hr;
+            try
+            {
+                IntPtr dst = D3.GetDC(t.Hwnd);
+                if (dst == IntPtr.Zero) return 0;
+                try { D3.BitBlt(dst, 0, 0, t.W, t.H, src, 0, 0, 0x00CC0020); }
+                finally { D3.ReleaseDC(t.Hwnd, dst); }
+            }
+            finally { surfReleaseDc(t.Surface, IntPtr.Zero); }
+            return 0;
+        }
+
         void Clear(Target t)
         {
             if (t.Rtv == IntPtr.Zero)
@@ -1156,6 +1231,7 @@ namespace LiteWall
                 foreach (var t in targets)
                 {
                     if (t.Rtv != IntPtr.Zero) Marshal.Release(t.Rtv);
+                    if (t.Surface != IntPtr.Zero) Marshal.Release(t.Surface);
                     if (t.Tex != IntPtr.Zero) Marshal.Release(t.Tex);
                     if (t.Swap != IntPtr.Zero) Marshal.Release(t.Swap);
                 }
@@ -1180,12 +1256,12 @@ namespace LiteWall
             {
                 sv = new SharedVideo(video, new PlaybackOptions { Scale = "fill", Mute = true });
                 say("engine: created");
-                for (int i = 0; i < 2; i++)
+                for (int i = 0; i < 3; i++)
                 {
                     var f = new Form { FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual,
                         Location = new Point(20 + i * 340, 20), ClientSize = new Size(320, 180), TopMost = true, BackColor = Color.Green };
                     f.Show();
-                    if (i == 1)
+                    if (i >= 1)
                     {
                         // Like the 24H2 "ModernLayered" host.
                         long ex = Native.GetWindowLong(f.Handle, Native.GWL_EXSTYLE).ToInt64();
@@ -1193,16 +1269,22 @@ namespace LiteWall
                         Native.SetLayeredWindowAttributes(f.Handle, 0, 255, Native.LWA_ALPHA);
                     }
                     forms.Add(f);
-                    sv.AddTarget(f, f.Handle);
+                    sv.AddTarget(f, f.Handle, i == 2 ? (bool?)false : null);
                 }
-                say("swap chains: 2 created (one layered)");
+                say("windows: plain (DXGI), layered (GDI), layered (DXGI)");
                 sv.Begin();
                 var until = DateTime.Now.AddSeconds(2);
                 while (DateTime.Now < until && !sv.Faulted) { Application.DoEvents(); Thread.Sleep(15); }
                 int f0 = sv.Frames, l0 = sv.Loops;
+                var cpu0 = Process.GetCurrentProcess().TotalProcessorTime;
                 until = DateTime.Now.AddSeconds(4);
                 while (DateTime.Now < until && !sv.Faulted) { Application.DoEvents(); Thread.Sleep(15); }
-                say("steady rate: " + (sv.Frames - f0) / 4.0 + " frames/s, " + (sv.Loops - l0) / 4.0 + " checks/s");
+                say("steady rate: " + (sv.Frames - f0) / 4.0 + " frames/s, " + (sv.Loops - l0) / 4.0 + " checks/s, CPU "
+                    + Math.Round((Process.GetCurrentProcess().TotalProcessorTime - cpu0).TotalMilliseconds / 4000.0 / Environment.ProcessorCount * 100, 1) + "% of the PC");
+                string[] first = forms.Select(f => Patch(f)).ToArray();
+                Thread.Sleep(400);
+                string[] second = forms.Select(f => Patch(f)).ToArray();
+                for (int i = 0; i < forms.Count; i++) say("window " + i + " moving: " + (first[i] != second[i]) + " (" + first[i] + ")");
                 say("memory: " + (Process.GetCurrentProcess().PrivateMemorySize64 / 1048576) + " MB private");
                 string w0 = ScreenPixel(forms[0]), w1 = ScreenPixel(forms[1]);
                 foreach (var f in forms) sv.SetPaused(f, true);
@@ -1218,6 +1300,96 @@ namespace LiteWall
                 foreach (var f in forms) f.Close();
                 File.WriteAllText(resultPath, log.ToString());
             }
+        }
+
+        // LiteWall.exe --desktop-test video.mp4 result.txt: plays on the real desktop layer and checks the picture moves.
+        public static void DesktopTest(string video, string resultPath)
+        {
+            var log = new StringBuilder();
+            Action<string> say = delegate(string s) { log.AppendLine(s); };
+            Action<double> pump = delegate(double secs)
+            {
+                var until = DateTime.Now.AddSeconds(secs);
+                while (DateTime.Now < until) { Application.DoEvents(); Thread.Sleep(10); }
+            };
+            try
+            {
+                var desk = Desktop.Find("auto");
+                if (desk == null) { say("no desktop found"); return; }
+                say("desktop: modern=" + desk.Modern + " os=" + Environment.OSVersion.Version);
+                var scr = Screen.PrimaryScreen;
+                foreach (bool layered in new[] { false, true })
+                foreach (bool shared in new[] { true, false })
+                {
+                    var st = new Settings();
+                    st.ModernLayered = layered;
+                    var o = new PlaybackOptions { Scale = "fill", Mute = true, File = video };
+                    SharedVideo sv = null;
+                    var p = new Player(scr.DeviceName, scr.Bounds, video);
+                    try
+                    {
+                        if (shared) sv = new SharedVideo(video, o);
+                        p.Start(st, desk, o, sv);
+                        if (sv != null) sv.Begin();
+                        pump(3);
+                        try
+                        {
+                            using (var shot = new Bitmap(scr.Bounds.Width, scr.Bounds.Height))
+                            {
+                                using (var g = Graphics.FromImage(shot)) g.CopyFromScreen(scr.Bounds.Location, Point.Empty, shot.Size);
+                                shot.Save(Path.Combine(Path.GetDirectoryName(resultPath), (layered ? "layered" : "plain") + "-" + (shared ? "shared" : "classic") + ".png"));
+                            }
+                        }
+                        catch { }
+                        string a = Grab(scr.Bounds); pump(0.4);
+                        string b = Grab(scr.Bounds); pump(0.4);
+                        string c = Grab(scr.Bounds);
+                        say((layered ? "layered" : "plain") + " + " + (shared ? "shared" : "classic") + ": moving=" + (a != b || b != c)
+                            + " sample " + a.Substring(0, Math.Min(24, a.Length)) + (sv != null ? "; " + sv.Stats() : ""));
+                    }
+                    catch (Exception ex) { say((layered ? "layered" : "plain") + " + " + (shared ? "shared" : "classic") + ": FAILED " + ex.Message); }
+                    finally
+                    {
+                        if (sv != null) sv.Dispose();
+                        p.Stop();
+                        pump(0.5);
+                    }
+                }
+            }
+            catch (Exception ex) { say("FAILED: " + ex); }
+            finally { File.WriteAllText(resultPath, log.ToString()); }
+        }
+
+        static string Grab(Rectangle screen)
+        {
+            using (var bmp = new Bitmap(320, 180))
+            {
+                using (var g = Graphics.FromImage(bmp))
+                    g.CopyFromScreen(screen.X + screen.Width / 2 - 160, screen.Y + screen.Height / 2 - 90, 0, 0, bmp.Size);
+                var sb = new StringBuilder();
+                var c0 = bmp.GetPixel(160, 90);
+                sb.Append(c0.R + "," + c0.G + "," + c0.B + " #");
+                long h = 17;
+                for (int y = 0; y < 180; y += 6) for (int x = 0; x < 320; x += 6) h = h * 31 + bmp.GetPixel(x, y).ToArgb();
+                sb.Append(h.ToString("X"));
+                return sb.ToString();
+            }
+        }
+
+        static string Patch(Form f)
+        {
+            try
+            {
+                using (var bmp = new Bitmap(f.ClientSize.Width, f.ClientSize.Height))
+                {
+                    using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(f.PointToScreen(Point.Empty), Point.Empty, bmp.Size);
+                    long h = 17;
+                    for (int y = 0; y < bmp.Height; y += 5) for (int x = 0; x < bmp.Width; x += 5) h = h * 31 + bmp.GetPixel(x, y).ToArgb();
+                    var c = bmp.GetPixel(bmp.Width / 2, bmp.Height / 2);
+                    return c.R + "," + c.G + "," + c.B + " #" + h.ToString("X");
+                }
+            }
+            catch (Exception ex) { return "n/a " + ex.Message; }
         }
 
         static string ScreenPixel(Form f)
@@ -1293,6 +1465,7 @@ namespace LiteWall
         public static readonly Guid IID_ID3D10Multithread = new Guid("9B7E4E00-342C-4106-A19F-4F2704F689F0");
         public static readonly Guid IID_IDXGIDevice = new Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
         public static readonly Guid IID_IDXGIFactory = new Guid("7b7166ec-21c7-44ae-b21a-c9ae321ae369");
+        public static readonly Guid IID_IDXGISurface1 = new Guid("4AE63092-6327-4c1b-80AE-BFE12EA32B86");
         public static readonly Guid IID_ID3D11Texture2D = new Guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
 
         public static void Check(int hr, string what)
@@ -1324,6 +1497,7 @@ namespace LiteWall
         public delegate int SetUInt32(IntPtr self, ref Guid key, int value);
         public delegate int CreateEngine(IntPtr self, uint flags, IntPtr attrs, out IntPtr engine);
         public delegate int Tick(IntPtr self, out long pts);
+        public delegate int GetDcFn(IntPtr self, int discard, out IntPtr hdc);
         public delegate int Transfer(IntPtr self, IntPtr dst, ref NRect src, ref RECT dstRect, ref MFARGB border);
         public delegate int CreateRtv(IntPtr self, IntPtr resource, IntPtr desc, out IntPtr rtv);
         public delegate void ClearRtv(IntPtr self, IntPtr rtv, float[] rgba);
@@ -1387,6 +1561,9 @@ namespace LiteWall
         [DllImport("winmm.dll")] public static extern int timeBeginPeriod(uint ms);
         [DllImport("winmm.dll")] public static extern int timeEndPeriod(uint ms);
         [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hwnd, out RECT r);
+        [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hwnd);
+        [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
+        [DllImport("gdi32.dll")] public static extern bool BitBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, uint rop);
     }
 
     class HostForm : Form
