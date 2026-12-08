@@ -25,6 +25,10 @@
 #include <dxgi.h>
 #include <mfapi.h>
 #include <mfobjects.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <propvarutil.h>
+#include <mferror.h>
 #include <dwmapi.h>
 #include <wtsapi32.h>
 #include <psapi.h>
@@ -169,6 +173,13 @@ static void Log(const wstring& msg)
     }
 }
 
+// True when an environment variable is set to "1" (tests and diagnostics only).
+static bool EnvIs1(const wchar_t* name)
+{
+    wchar_t v[8] = {};
+    return GetEnvironmentVariableW(name, v, 8) == 1 && v[0] == L'1';
+}
+
 static wstring Hex(HRESULT hr)
 {
     wchar_t b[16];
@@ -206,6 +217,7 @@ struct VideoOptions
     int volume = 40;
     double rate = 1;
     wstring file;   // what to open: the video or its optimised copy
+    bool spareOnDemand = false;   // load the second decoder only near the restart (less memory)
 };
 
 struct PerVideo
@@ -226,6 +238,7 @@ struct Settings
     bool pauseFullscreen = true, pauseMaximized = false, pauseBattery = true;
     wstring desktopMode = L"auto";
     bool modernLayered = false;
+    bool spareOnDemand = false;
     std::map<wstring, PerVideo> perVideo;   // key: lower-case path
 
     static Settings Load()
@@ -248,6 +261,7 @@ struct Settings
             else if (kl == L"pausebattery") s.pauseBattery = v == L"1";
             else if (kl == L"desktopmode") s.desktopMode = Lower(v);
             else if (kl == L"modernlayered") s.modernLayered = v == L"1";
+            else if (kl == L"spareondemand") s.spareOnDemand = v == L"1";
         }
         for (auto& line : ReadLines(dir + L"\\videos.tsv"))
         {
@@ -321,6 +335,7 @@ VideoOptions Settings::OptionsFor(const wstring& path) const
     o.volume = v.sound == 1 ? v.volume : volume;
     o.rate = v.speed;
     o.file = path;
+    o.spareOnDemand = spareOnDemand;
     if (v.optimise == 1)
     {
         wstring c = OptimisedCopy(path);
@@ -527,6 +542,7 @@ public:
     SharedVideo(const wstring& file, const VideoOptions& o) : url(file), scale(o.scale), anchor(o.anchor)
     {
         mute = o.mute;
+        onDemand = o.spareOnDemand || EnvIs1(L"LITEWALL_ONDEMAND");
         volume = std::max(0, std::min(100, o.volume)) / 100.0;
         rate = o.rate > 0 ? o.rate : 1;
         try
@@ -543,13 +559,14 @@ public:
             notify[0] = new EngineNotify([this](DWORD e, DWORD_PTR a, DWORD b) { OnEvent(0, e, a, b); });
             notify[1] = new EngineNotify([this](DWORD e, DWORD_PTR a, DWORD b) { OnEvent(1, e, a, b); });
             engines[0] = MakeEngine(notify[0]);
-            try { engines[1] = MakeEngine(notify[1]); }
+            try { if (!noSpare && !onDemand) engines[1] = MakeEngine(notify[1]); }
             catch (const Failure& f) { Log(L"Seamless looping unavailable: " + f.what + L" " + Hex(f.hr)); }
             ownerOf[0] = engines[0];
             ownerOf[1] = engines[1];
             active = engines[0];
             spare = engines[1];
-            Setup(active, spare == nullptr, mute);
+            // On demand, the playing decoder loops by itself too: if the spare isn't ready in time, the loop still happens.
+            Setup(active, spare == nullptr || onDemand, mute);
             if (spare) Setup(spare, false, true);
         }
         catch (...)
@@ -688,11 +705,17 @@ private:
     bool mfStarted = false, started = false;
     std::atomic<bool> stop{ false }, enginePaused{ true }, handoff{ false };
     bool loggedLoop = false;
+    bool onDemand = false, metaDone = false;
+    std::atomic<bool> spareMaking{ false }, spareBroken{ false };
+    std::thread maker, retirer;
+    double handoffFrom = 0;
     std::atomic<bool> spareFailed{ false }, redrawWanted{ false };
     ULONGLONG handoffSince = 0, openedAt = 0;
     long long fileBytes = 0;
     std::atomic<int> videoW{ 0 }, videoH{ 0 }, aspX{ 0 }, aspY{ 0 };
-    bool traceEvents = GetEnvironmentVariableW(L"LITEWALL_TRACE", nullptr, 0) > 0;
+    bool traceEvents = EnvIs1(L"LITEWALL_TRACE");
+    bool keepAudio = EnvIs1(L"LITEWALL_KEEPAUDIO");   // tests only
+    bool noSpare = EnvIs1(L"LITEWALL_NOSPARE");       // tests only
     std::thread thread;
     std::condition_variable_any wakeCv;
 
@@ -726,7 +749,9 @@ private:
         if (SUCCEEDED(hr)) hr = attrs->SetUnknown(kAttrDxgiManager, manager);
         if (SUCCEEDED(hr)) hr = attrs->SetUINT32(kAttrOutputFormat, DXGI_FORMAT_B8G8R8A8_UNORM);
         if (SUCCEEDED(hr)) hr = CoCreateInstance(kClsidEngineFactory, nullptr, CLSCTX_INPROC_SERVER, kIidEngineFactory, (void**)&cf);
-        if (SUCCEEDED(hr)) hr = cf->CreateInstance(0, attrs, &e);
+        // With sound off, FORCEMUTE skips the audio pipeline entirely (no audio decoder or output device).
+        DWORD flags = mute && !keepAudio ? 0x4 /* MF_MEDIA_ENGINE_FORCEMUTE */ : 0;
+        if (SUCCEEDED(hr)) hr = cf->CreateInstance(flags, attrs, &e);
         SafeRelease(cf);
         attrs->Release();
         Check(hr, L"create Media Engine");
@@ -769,6 +794,7 @@ private:
     {
         if (!spare) return;
         Log(L"Seamless looping turned off: " + why + L".");
+        spareBroken = true;
         spare->Pause();
         handoff = false;
         spare = nullptr;   // released with the others at the end
@@ -781,8 +807,9 @@ private:
         if (stop) return;
         IEngine* e = ownerOf[which];
         if (traceEvents) Log(L"event " + std::to_wstring(ev) + L" from decoder " + std::to_wstring(which) + L" (" + std::to_wstring((long long)p1) + L", " + Hex((HRESULT)p2) + L")");
-        if (ev == 10 && which == 0)   // the first engine's video details
+        if (ev == 10 && !metaDone)   // the video's details, once
         {
+            metaDone = true;
             DWORD w = 0, h = 0, ax = 0, ay = 0;
             e->GetNativeVideoSize(&w, &h);
             if (SUCCEEDED(e->GetVideoAspectRatio(&ax, &ay)) && ax > 0 && ay > 0) { aspX = ax; aspY = ay; }
@@ -964,14 +991,62 @@ private:
         context->ClearRenderTargetView(t.rtv, black);
     }
 
+    void MakeSpareSoon()
+    {
+        spareMaking = true;
+        if (maker.joinable()) maker.join();
+        maker = std::thread([this]
+        {
+            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            int slot;
+            { std::lock_guard<std::mutex> l(gate); slot = engines[0] == active ? 1 : 0; }
+            IEngine* e = nullptr;
+            try
+            {
+                e = MakeEngine(notify[slot]);
+                ownerOf[slot] = e;
+                Setup(e, false, true);
+                BSTR b = SysAllocString(url.c_str());
+                HRESULT hr = e->SetSource(b);
+                SysFreeString(b);
+                Check(hr, L"SetSource");
+            }
+            catch (const Failure& f)
+            {
+                Log(L"Couldn't load the second decoder (" + f.what + L" " + Hex(f.hr) + L"); the video will loop without it.");
+                spareBroken = true;
+                if (e) { e->Shutdown(); e->Release(); e = nullptr; }
+            }
+            {
+                std::lock_guard<std::mutex> l(gate);
+                if (e && !stop) { engines[slot] = e; spare = e; e = nullptr; }
+            }
+            if (e) { e->Shutdown(); e->Release(); }
+            spareMaking = false;
+            CoUninitialize();
+        });
+    }
+
+    void Retire(IEngine* old)
+    {
+        if (retirer.joinable()) retirer.join();
+        retirer = std::thread([old]
+        {
+            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            old->Shutdown();
+            old->Release();
+            CoUninitialize();
+        });
+    }
+
     void LoggedLoop()
     {
         if (loggedLoop) return;
         loggedLoop = true;
         double secs = (GetTickCount64() - openedAt) / 1000.0;
         wchar_t b[160];
-        if (secs > 1 && fileBytes > 0) swprintf(b, 160, L"Video reached its end after about %.0f s, about %.0f Mbit/s; looping%s", secs, fileBytes * 8 / secs / 1e6, spare ? L" seamlessly." : L".");
-        else swprintf(b, 160, L"Video reached its end after about %.0f s; looping%s", secs, spare ? L" seamlessly." : L".");
+        if (secs > 1 && fileBytes > 0) swprintf(b, 160, L"Video reached its end after about %.0f s, about %.0f Mbit/s; looping%s", secs, fileBytes * 8 / secs / 1e6, spare || onDemand ? L" seamlessly." : L".");
+        else swprintf(b, 160, L"Video reached its end after about %.0f s; looping%s", secs, spare || onDemand ? L" seamlessly." : L".");
         Log(b);
     }
 
@@ -1003,6 +1078,12 @@ private:
                 LONGLONG pts = 0;
                 if (spareFailed.exchange(false)) { std::lock_guard<std::mutex> l(gate); DropSpare(L"the second decoder reported an error"); }
 
+                if (onDemand && !spare && !spareMaking && !spareBroken && !enginePaused)
+                {
+                    // Load the spare about 3 seconds before the restart, on a thread of its own so playback doesn't stutter.
+                    double d = active->GetDuration(), now = active->GetCurrentTime();
+                    if (d > 0.5 && std::isfinite(d) && d - now <= 3.0 * rate) MakeSpareSoon();
+                }
                 if (spare && !handoff && !enginePaused)
                 {
                     // Start the spare about a frame before the end, so its first frame is ready in time.
@@ -1010,7 +1091,7 @@ private:
                     if (d > 0.5 && std::isfinite(d) && now >= d - 0.03 * rate)
                     {
                         std::lock_guard<std::mutex> l(gate);
-                        if (!stop && !enginePaused && spare) { spare->Play(); handoff = true; handoffSince = GetTickCount64(); }
+                        if (!stop && !enginePaused && spare) { spare->Play(); handoff = true; handoffSince = GetTickCount64(); handoffFrom = now; }
                     }
                 }
 
@@ -1022,9 +1103,20 @@ private:
                     IEngine* old = active;
                     active = spare; spare = old; handoff = false;
                     active->SetMuted(mute);
-                    spare->SetMuted(TRUE);
-                    spare->Pause();
-                    spare->SetCurrentTime(0);
+                    if (onDemand)
+                    {
+                        // Close the old decoder (on another thread: shutting down can take a moment) to free its memory.
+                        active->SetLoop(TRUE);
+                        spare = nullptr;
+                        for (int i = 0; i < 2; i++) if (engines[i] == old) engines[i] = nullptr;
+                        Retire(old);
+                    }
+                    else
+                    {
+                        spare->SetMuted(TRUE);
+                        spare->Pause();
+                        spare->SetCurrentTime(0);
+                    }
                     seamless++;
                     LoggedLoop();
                     fresh = true;
@@ -1032,7 +1124,15 @@ private:
                 else
                 {
                     fresh = active->OnVideoStreamTick(&pts) == S_OK;
-                    if (handoff && GetTickCount64() - handoffSince > 2000) { std::lock_guard<std::mutex> l(gate); DropSpare(L"the second decoder didn't start in time"); }
+                    if (handoff && active->GetCurrentTime() + 0.5 < handoffFrom)
+                    {
+                        // The playing decoder looped by itself first: put the spare back at the start for next time.
+                        std::lock_guard<std::mutex> l(gate);
+                        spare->Pause();
+                        spare->SetCurrentTime(0);
+                        handoff = false;
+                    }
+                    else if (handoff && GetTickCount64() - handoffSince > 2000) { std::lock_guard<std::mutex> l(gate); DropSpare(L"the second decoder didn't start in time"); }
                 }
                 bool redraw = redrawWanted.exchange(false);
                 if (!fresh && !redraw) { Sleep(1); continue; }
@@ -1106,6 +1206,8 @@ private:
 
     void Release()
     {
+        if (maker.joinable()) maker.join();
+        if (retirer.joinable()) retirer.join();
         for (int i = 0; i < 2; i++)
         {
             if (notify[i]) notify[i]->Detach();
@@ -1564,27 +1666,41 @@ static int SelfTest(const wstring& video, const wstring& resultPath)
         SharedVideo sv(video, o);
         say(L"engine: created");
         HWND w[3];
+        // LITEWALL_TEST_D3D9: like Tom's PC (three 1920x1080 layered windows drawn with Direct3D 9).
+        bool likeTom = EnvIs1(L"LITEWALL_TEST_D3D9");
         for (int i = 0; i < 3; i++)
         {
-            // plain (DXGI), layered (GDI), layered (Direct3D 9)
-            w[i] = CreateWindowExW(WS_EX_TOPMOST | (i >= 1 ? WS_EX_LAYERED : 0), kHostClass, L"test", WS_POPUP | WS_VISIBLE,
-                20 + i * 340, 20, 320, 180, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-            if (i >= 1) SetLayeredWindowAttributes(w[i], 0, 255, LWA_ALPHA);
-            sv.AddTarget((void*)(INT_PTR)(i + 1), w[i], i == 2 ? Output::D3d9 : Output::Auto);
+            // otherwise: plain (DXGI), layered (GDI), layered (Direct3D 9)
+            w[i] = CreateWindowExW(WS_EX_TOPMOST | (i >= 1 || likeTom ? WS_EX_LAYERED : 0), kHostClass, L"test", WS_POPUP | WS_VISIBLE,
+                20 + i * 340, 20, likeTom ? 1920 : 320, likeTom ? 1080 : 180, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+            if (i >= 1 || likeTom) SetLayeredWindowAttributes(w[i], 0, 255, LWA_ALPHA);
+            sv.AddTarget((void*)(INT_PTR)(i + 1), w[i], i == 2 || likeTom ? Output::D3d9 : Output::Auto);
         }
         sv.Begin();
-        auto pump = [](DWORD ms)
+        unsigned long long memMin = ~0ULL, memMax = 0;
+        bool sampling = false;
+        auto pump = [&](DWORD ms)
         {
-            ULONGLONG until = GetTickCount64() + ms;
+            ULONGLONG until = GetTickCount64() + ms, nextSample = 0;
             MSG msg;
             while (GetTickCount64() < until)
             {
                 while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+                if (sampling && GetTickCount64() >= nextSample)
+                {
+                    PROCESS_MEMORY_COUNTERS_EX m = {};
+                    m.cb = sizeof(m);
+                    GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&m, sizeof(m));
+                    memMin = std::min<unsigned long long>(memMin, m.PrivateUsage);
+                    memMax = std::max<unsigned long long>(memMax, m.PrivateUsage);
+                    nextSample = GetTickCount64() + 100;
+                }
                 Sleep(10);
             }
         };
         pump(2000);
         int f0 = sv.frames;
+        sampling = true;
         FILETIME a, b, k0, u0, k1, u1;
         GetProcessTimes(GetCurrentProcess(), &a, &b, &k0, &u0);
         pump(11000);
@@ -1601,6 +1717,8 @@ static int SelfTest(const wstring& video, const wstring& resultPath)
             (unsigned long long)pm.PrivateUsage / 1048576);
         say(buf);
         say(L"stats: " + sv.Stats() + (sv.faulted ? L" (faulted)" : L""));
+        swprintf(buf, 300, L"memory over the run: lowest %llu MB, highest %llu MB", memMin / 1048576, memMax / 1048576);
+        say(buf);
         sv.Stop();
         for (auto h : w) DestroyWindow(h);
     }
@@ -1608,6 +1726,157 @@ static int SelfTest(const wstring& video, const wstring& resultPath)
     std::string data = ToUtf8(out);
     HANDLE f = CreateFileW(resultPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     if (f != INVALID_HANDLE_VALUE) { DWORD wr; WriteFile(f, data.data(), (DWORD)data.size(), &wr, nullptr); CloseHandle(f); }
+    return 0;
+}
+
+// ============================================================================================ tools for LiteWall
+// Progress and results go to standard output (LiteWall reads them), one line at a time.
+static void Say(const std::string& line)
+{
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!out || out == INVALID_HANDLE_VALUE) return;
+    std::string l = line + "\n";
+    DWORD w;
+    WriteFile(out, l.data(), (DWORD)l.size(), &w, nullptr);
+}
+
+// --probe video: "duration <seconds> <width> <height>"
+static int Probe(const wstring& file)
+{
+    if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_FULL))) { Say("error Media Foundation isn't available"); return 1; }
+    IMFSourceReader* r = nullptr;
+    int code = 1;
+    if (SUCCEEDED(MFCreateSourceReaderFromURL(file.c_str(), nullptr, &r)))
+    {
+        PROPVARIANT v;
+        PropVariantInit(&v);
+        double secs = 0;
+        if (SUCCEEDED(r->GetPresentationAttribute((DWORD)MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &v))) secs = v.uhVal.QuadPart / 1e7;
+        PropVariantClear(&v);
+        UINT32 w = 0, h = 0;
+        IMFMediaType* t = nullptr;
+        if (SUCCEEDED(r->GetNativeMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &t))) { MFGetAttributeSize(t, MF_MT_FRAME_SIZE, &w, &h); t->Release(); }
+        char b[120];
+        snprintf(b, sizeof(b), "duration %.3f %u %u", secs, w, h);
+        Say(b);
+        r->Release();
+        code = 0;
+    }
+    else Say("error the video couldn't be opened");
+    MFShutdown();
+    return code;
+}
+
+// --repeat source dest times: writes the clip end to end `times` times into a new MP4, copying the compressed video
+// and sound as they are (no re-encoding, so no loss of quality). Prints "progress <0-100>", then "done" or "error ...".
+static int Repeat(const wstring& src, const wstring& dst, int times)
+{
+    if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_FULL))) { Say("error Media Foundation isn't available"); return 1; }
+    IMFSourceReader* r = nullptr;
+    IMFSinkWriter* w = nullptr;
+    wstring part = dst + L".part.mp4";
+    std::string err;
+    try
+    {
+        Check(MFCreateSourceReaderFromURL(src.c_str(), nullptr, &r), L"open the video");
+        PROPVARIANT v;
+        PropVariantInit(&v);
+        Check(r->GetPresentationAttribute((DWORD)MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &v), L"read its length");
+        double total = std::max(1.0, (double)v.uhVal.QuadPart);
+        PropVariantClear(&v);
+
+        DeleteFileW(part.c_str());
+        IMFAttributes* wa = nullptr;
+        MFCreateAttributes(&wa, 1);
+        wa->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+        HRESULT hr = MFCreateSinkWriterFromURL(part.c_str(), nullptr, wa, &w);
+        wa->Release();
+        Check(hr, L"create the new file");
+
+        // Copy the video, and the sound if MP4 can hold it as it is.
+        std::map<DWORD, DWORD> map;   // reader stream -> writer stream
+        bool video = false;
+        for (DWORD i = 0;; i++)
+        {
+            IMFMediaType* t = nullptr;
+            hr = r->GetNativeMediaType(i, 0, &t);
+            if (hr == MF_E_INVALIDSTREAMNUMBER) break;
+            if (FAILED(hr)) continue;
+            GUID major = {}, sub = {};
+            t->GetGUID(MF_MT_MAJOR_TYPE, &major);
+            t->GetGUID(MF_MT_SUBTYPE, &sub);
+            bool ok = (major == MFMediaType_Video && (sub == MFVideoFormat_H264 || sub == MFVideoFormat_HEVC))
+                || (major == MFMediaType_Audio && (sub == MFAudioFormat_AAC || sub == MFAudioFormat_MP3));
+            if (major == MFMediaType_Video && !ok) { t->Release(); throw Failure{ L"only H.264 and HEVC videos (most MP4s) can be repeated without re-encoding", E_NOTIMPL }; }
+            r->SetStreamSelection(i, ok);
+            if (ok)
+            {
+                DWORD out = 0;
+                Check(w->AddStream(t, &out), L"add a stream");
+                Check(w->SetInputMediaType(out, t, nullptr), L"set up a stream");
+                map[i] = out;
+                if (major == MFMediaType_Video) video = true;
+            }
+            t->Release();
+        }
+        if (!video) throw Failure{ L"no video found", E_FAIL };
+        Check(w->BeginWriting(), L"start writing");
+
+        LONGLONG offset = 0;
+        int lastPct = -1;
+        for (int n = 0; n < times; n++)
+        {
+            if (n > 0)
+            {
+                PROPVARIANT start;
+                InitPropVariantFromInt64(0, &start);
+                hr = r->SetCurrentPosition(GUID_NULL, start);
+                PropVariantClear(&start);
+                Check(hr, L"go back to the start");
+            }
+            LONGLONG end = 0;
+            std::set<DWORD> ended;
+            while (ended.size() < map.size())
+            {
+                DWORD stream = 0, flags = 0;
+                LONGLONG ts = 0;
+                IMFSample* sample = nullptr;
+                Check(r->ReadSample((DWORD)MF_SOURCE_READER_ANY_STREAM, 0, &stream, &flags, &ts, &sample), L"read the video");
+                if (flags & MF_SOURCE_READERF_ENDOFSTREAM) ended.insert(stream);
+                if (!sample) continue;
+                auto it = map.find(stream);
+                if (it != map.end())
+                {
+                    LONGLONG dur = 0;
+                    sample->GetSampleDuration(&dur);
+                    if (ts + dur > end) end = ts + dur;
+                    sample->SetSampleTime(ts + offset);
+                    sample->SetUINT32(MFSampleExtension_Discontinuity, FALSE);
+                    hr = w->WriteSample(it->second, sample);
+                    if (FAILED(hr)) { sample->Release(); Check(hr, L"write the video"); }
+                    int pct = (int)std::min(99.0, (n + std::min(1.0, ts / total)) * 100.0 / times);
+                    if (pct != lastPct) { lastPct = pct; Say("progress " + std::to_string(pct)); }
+                }
+                sample->Release();
+            }
+            offset += end;   // the next copy starts where this one ended
+        }
+        Check(w->Finalize(), L"finish the file");
+        w->Release(); w = nullptr;
+        r->Release(); r = nullptr;
+        DeleteFileW(dst.c_str());
+        if (!MoveFileW(part.c_str(), dst.c_str())) throw Failure{ L"rename the finished file", HRESULT_FROM_WIN32(GetLastError()) };
+        Say("progress 100");
+        Say("done");
+    }
+    catch (const Failure& f)
+    {
+        err = ToUtf8(f.what) + (f.hr == E_NOTIMPL || f.hr == E_FAIL ? "" : " (" + ToUtf8(Hex(f.hr)) + ")");
+    }
+    if (w) w->Release();
+    if (r) r->Release();
+    MFShutdown();
+    if (!err.empty()) { DeleteFileW(part.c_str()); Say("error " + err); return 1; }
     return 0;
 }
 
@@ -1635,6 +1904,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argc >= 4 && wcscmp(argv[1], L"--engine-test") == 0) return SelfTest(argv[2], argv[3]);
+    if (argc >= 3 && wcscmp(argv[1], L"--probe") == 0) return Probe(argv[2]);
+    if (argc >= 5 && wcscmp(argv[1], L"--repeat") == 0) return Repeat(argv[2], argv[3], std::max(2, std::min(50, _wtoi(argv[4]))));
 
     DWORD parentPid = 0;
     for (int i = 1; i + 1 < argc; i++) if (wcscmp(argv[i], L"--parent") == 0) parentPid = (DWORD)_wtoi(argv[i + 1]);
