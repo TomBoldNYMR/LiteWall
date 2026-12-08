@@ -21,6 +21,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d9.h>
 #include <dxgi.h>
 #include <mfapi.h>
 #include <mfobjects.h>
@@ -43,6 +44,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #ifdef GetCurrentTime
@@ -52,7 +54,7 @@
 using std::wstring;
 
 // ============================================================================================ small helpers
-static const wchar_t* kVersion = L"1.0";
+static const wchar_t* kVersion = L"1.1";
 
 static wstring AppDataDir()
 {
@@ -442,6 +444,55 @@ public:
     void Detach() { handler = nullptr; }
 };
 
+// How a frame gets from the graphics card into a screen's window.
+//   Dxgi: a DXGI swap chain (newest, but layered windows don't update from it)
+//   Gdi:  copied in with GDI (works with layered windows on most PCs)
+//   D3d9: a Direct3D 9 swap chain, the way Windows' own video renderer (EVR) draws
+enum class Output { Auto, Dxgi, Gdi, D3d9 };
+
+static Output ParseOutput(const wstring& v)
+{
+    wstring l = Lower(v);
+    return l == L"dxgi" ? Output::Dxgi : l == L"gdi" ? Output::Gdi : l == L"d3d9" ? Output::D3d9 : Output::Auto;
+}
+
+static const wchar_t* OutputName(Output o)
+{
+    return o == Output::Dxgi ? L"dxgi" : o == Output::Gdi ? L"gdi" : o == Output::D3d9 ? L"d3d9" : L"auto";
+}
+
+// The player's own settings (player.ini): what the output test found works on this PC.
+struct PlayerPrefs
+{
+    Output output = Output::Auto;
+    int layered = -1;   // -1 = use LiteWall's ModernLayered setting
+
+    static wstring Path() { return AppDataDir() + L"\\player.ini"; }
+
+    static PlayerPrefs Load()
+    {
+        PlayerPrefs p;
+        for (auto& raw : ReadLines(Path()))
+        {
+            wstring line = Trim(raw);
+            size_t eq = line.find(L'=');
+            if (eq == wstring::npos) continue;
+            wstring k = Lower(Trim(line.substr(0, eq))), v = Trim(line.substr(eq + 1));
+            if (k == L"output") p.output = ParseOutput(v);
+            else if (k == L"layered") p.layered = v == L"1" ? 1 : v == L"0" ? 0 : -1;
+        }
+        return p;
+    }
+
+    void Save() const
+    {
+        std::string text = ToUtf8(wstring(L"# Written by the LiteWall player's output test.\r\n# Output: auto | dxgi | gdi | d3d9    Layered: 1 | 0 | (empty = LiteWall's setting)\r\nOutput=")
+            + OutputName(output) + L"\r\nLayered=" + (layered == 1 ? L"1" : layered == 0 ? L"0" : L"") + L"\r\n");
+        HANDLE f = CreateFileW(Path().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        if (f != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(f, text.data(), (DWORD)text.size(), &w, nullptr); CloseHandle(f); }
+    }
+};
+
 // ============================================================================================ one decoder for several screens
 //
 // The Media Engine decodes straight into graphics-card memory. A render thread copies each new frame into every
@@ -455,10 +506,13 @@ public:
         void* owner = nullptr;
         HWND hwnd = nullptr;
         int w = 0, h = 0;
-        bool gdi = false;
+        Output mode = Output::Dxgi;
+        bool gdi = false;                 // the picture lives in a texture of its own (GDI and Direct3D 9)
         IDXGISwapChain* swap = nullptr;
-        ID3D11Texture2D* tex = nullptr;   // swap chain buffer (DXGI) or shared picture (GDI)
+        ID3D11Texture2D* tex = nullptr;   // swap chain buffer (DXGI) or shared picture (GDI, Direct3D 9)
         IDXGISurface1* surface = nullptr;
+        IDirect3DSwapChain9* swap9 = nullptr;
+        IDirect3DTexture9* tex9 = nullptr;
         ID3D11RenderTargetView* rtv = nullptr;
         int texW = 0, texH = 0;
         std::atomic<bool> paused{ false };
@@ -510,7 +564,7 @@ public:
     int ScreenCount() { std::lock_guard<std::mutex> l(gate); return (int)targets.size(); }
 
     // One screen's window. Called on the UI thread before Begin.
-    void AddTarget(void* owner, HWND hwnd)
+    void AddTarget(void* owner, HWND hwnd, Output want = Output::Auto)
     {
         RECT rc;
         GetClientRect(hwnd, &rc);
@@ -520,7 +574,10 @@ public:
         t->w = std::max(1L, rc.right - rc.left);
         t->h = std::max(1L, rc.bottom - rc.top);
         // Layered windows only update through GDI; Stretch also goes through GDI (the Media Engine keeps the shape).
-        t->gdi = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED) != 0 || scale == L"stretch";
+        bool layered = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED) != 0;
+        t->mode = want != Output::Auto ? want : layered ? Output::Gdi : Output::Dxgi;
+        if (t->mode == Output::Dxgi && scale == L"stretch") t->mode = Output::Gdi;   // the Media Engine keeps the shape; GDI can stretch
+        t->gdi = t->mode != Output::Dxgi;
         if (!t->gdi)
         {
             DXGI_SWAP_CHAIN_DESC d = {};
@@ -567,8 +624,18 @@ public:
         ApplyPause();
     }
 
+    void SetPausedAll(bool p)
+    {
+        {
+            std::lock_guard<std::mutex> l(gate);
+            for (auto& t : targets) t->paused = p;
+        }
+        ApplyPause();
+    }
+
     void Redraw(void* owner)
     {
+        if (frames == 0) return;   // nothing to draw yet
         std::lock_guard<std::mutex> l(gate);
         for (auto& t : targets) if (t->owner == owner) t->drawn = false;
         redrawWanted = true;
@@ -591,8 +658,13 @@ public:
     wstring Stats()
     {
         wchar_t b[200];
-        swprintf(b, 200, L"%d frames, %d seamless loops, %d stalls (longest gap %d ms)", frames.load(), seamless.load(), stalls.load(), longestGap.load());
-        return b;
+        swprintf(b, 200, L"%d frames, %d seamless loops, %d stalls (longest gap %d ms), drawing with ", frames.load(), seamless.load(), stalls.load(), longestGap.load());
+        wstring r = b;
+        std::lock_guard<std::mutex> l(gate);
+        std::set<wstring> modes;
+        for (auto& t : targets) modes.insert(OutputName(t->mode));
+        for (auto& m : modes) r += m + L" ";
+        return r;
     }
 
 private:
@@ -603,6 +675,9 @@ private:
     std::vector<std::shared_ptr<Target>> targets;
     ID3D11Device* device = nullptr;
     ID3D11DeviceContext* context = nullptr;
+    IDirect3D9Ex* d3d9 = nullptr;
+    IDirect3DDevice9Ex* dev9 = nullptr;
+    ID3D11Query* query = nullptr;   // waits for a frame to finish before Direct3D 9 reads it
     IDXGIFactory* factory = nullptr;
     IDeviceManager* manager = nullptr;
     EngineNotify* notify[2] = { nullptr, nullptr };
@@ -772,19 +847,21 @@ private:
         h = std::max(1, (int)std::lround(w / vAR));
     }
 
-    // Shares one picture between GDI screens of the same size. Render thread.
-    void EnsureGdiTexture(Target& t, std::map<std::pair<int, int>, Target*>& made)
+    // The picture texture for a GDI or Direct3D 9 screen; screens of the same size and kind share one. Render thread.
+    void EnsureTexture(Target& t, std::map<std::tuple<int, int, int>, Target*>& made)
     {
         int w, h;
         GdiSize(t, w, h);
         if (t.tex && t.texW == w && t.texH == h) return;
-        SafeRelease(t.rtv); SafeRelease(t.surface); SafeRelease(t.tex);
-        auto key = std::make_pair(w, h);
+        SafeRelease(t.rtv); SafeRelease(t.surface); SafeRelease(t.tex); SafeRelease(t.tex9);
+        auto key = std::make_tuple(w, h, (int)t.mode);
         auto it = made.find(key);
         if (it != made.end() && it->second->tex)
         {
-            t.tex = it->second->tex; t.tex->AddRef();
-            t.surface = it->second->surface; t.surface->AddRef();
+            Target& twin = *it->second;
+            t.tex = twin.tex; t.tex->AddRef();
+            if (twin.surface) { t.surface = twin.surface; t.surface->AddRef(); }
+            if (twin.tex9) { t.tex9 = twin.tex9; t.tex9->AddRef(); }
             t.texW = w; t.texH = h;
             return;
         }
@@ -793,12 +870,70 @@ private:
         d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         d.SampleDesc.Count = 1;
         d.Usage = D3D11_USAGE_DEFAULT;
-        d.BindFlags = D3D11_BIND_RENDER_TARGET;
-        d.MiscFlags = D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
+        d.BindFlags = D3D11_BIND_RENDER_TARGET | (t.mode == Output::D3d9 ? D3D11_BIND_SHADER_RESOURCE : 0);
+        d.MiscFlags = t.mode == Output::D3d9 ? D3D11_RESOURCE_MISC_SHARED : D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
         Check(device->CreateTexture2D(&d, nullptr, &t.tex), L"CreateTexture2D");
-        Check(t.tex->QueryInterface(__uuidof(IDXGISurface1), (void**)&t.surface), L"IDXGISurface1");
+        if (t.mode == Output::Gdi) Check(t.tex->QueryInterface(__uuidof(IDXGISurface1), (void**)&t.surface), L"IDXGISurface1");
+        else
+        {
+            // Direct3D 9 opens the same texture through a shared handle.
+            IDXGIResource* res = nullptr;
+            HANDLE shared = nullptr;
+            Check(t.tex->QueryInterface(__uuidof(IDXGIResource), (void**)&res), L"IDXGIResource");
+            HRESULT hr = res->GetSharedHandle(&shared);
+            res->Release();
+            Check(hr, L"GetSharedHandle");
+            EnsureD3d9(t);
+            Check(dev9->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &t.tex9, &shared), L"open shared texture in Direct3D 9");
+        }
         t.texW = w; t.texH = h;
         made[key] = &t;
+    }
+
+    void EnsureD3d9(Target& t)
+    {
+        if (!d3d9) Check(Direct3DCreate9Ex(D3D_SDK_VERSION, &d3d9), L"Direct3DCreate9Ex");
+        D3DPRESENT_PARAMETERS pp = {};
+        pp.BackBufferWidth = t.w;
+        pp.BackBufferHeight = t.h;
+        pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+        pp.BackBufferCount = 1;
+        pp.SwapEffect = D3DSWAPEFFECT_COPY;
+        pp.hDeviceWindow = t.hwnd;
+        pp.Windowed = TRUE;
+        pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+        if (!dev9)
+        {
+            Check(d3d9->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, t.hwnd,
+                D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED | D3DCREATE_FPU_PRESERVE, &pp, nullptr, &dev9), L"CreateDeviceEx");
+            Check(dev9->GetSwapChain(0, &t.swap9), L"GetSwapChain");
+            D3D11_QUERY_DESC qd = { D3D11_QUERY_EVENT, 0 };
+            device->CreateQuery(&qd, &query);
+        }
+        else if (!t.swap9) Check(dev9->CreateAdditionalSwapChain(&pp, &t.swap9), L"CreateAdditionalSwapChain");
+    }
+
+    // Wait (briefly) until the graphics card has finished writing the frame, so Direct3D 9 doesn't read half of it.
+    void FinishFrame()
+    {
+        if (!query) { context->Flush(); return; }
+        context->End(query);
+        context->Flush();
+        for (int i = 0; i < 200 && context->GetData(query, nullptr, 0, 0) == S_FALSE; i++) Sleep(0);
+    }
+
+    HRESULT Present9(Target& t)
+    {
+        if (!t.swap9) EnsureD3d9(t);
+        IDirect3DSurface9* src = nullptr;
+        IDirect3DSurface9* back = nullptr;
+        HRESULT hr = t.tex9->GetSurfaceLevel(0, &src);
+        if (SUCCEEDED(hr)) hr = t.swap9->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &back);
+        if (SUCCEEDED(hr)) hr = dev9->StretchRect(src, nullptr, back, nullptr, D3DTEXF_LINEAR);
+        SafeRelease(src);
+        SafeRelease(back);
+        if (SUCCEEDED(hr)) hr = t.swap9->Present(nullptr, nullptr, t.hwnd, nullptr, 0);
+        return hr;
     }
 
     HRESULT Blit(Target& t)
@@ -847,6 +982,7 @@ private:
         ULONGLONG lastFrameAt = 0;
         double lastTime = 0;
         const ARGB border = { 0, 0, 0, 255 };
+        int transferFailures = 0;
         std::mutex waitLock;
         try
         {
@@ -903,23 +1039,37 @@ private:
 
                 std::vector<std::shared_ptr<Target>> list;
                 { std::lock_guard<std::mutex> l(gate); list = targets; }
-                std::map<std::pair<int, int>, Target*> made;
+                std::map<std::tuple<int, int, int>, Target*> made;
+                bool finished = false;
                 std::set<ID3D11Texture2D*> done;
                 for (auto& tp : list)
                 {
                     Target& t = *tp;
                     if (t.paused && t.drawn && !redraw) continue;
-                    if (t.gdi) EnsureGdiTexture(t, made);
+                    if (t.gdi) EnsureTexture(t, made);
                     if (!done.count(t.tex))
                     {
                         NRect s; RECT d;
                         bool bars = Rects(t.gdi ? t.texW : t.w, t.gdi ? t.texH : t.h, s, d, t.gdi && scale == L"stretch");
                         if (bars) Clear(t);
                         HRESULT thr = active->TransferVideoFrame(t.tex, &s, &d, &border);
-                        if (FAILED(thr)) { if (!faulted.exchange(true)) Log(L"Video stopped: TransferVideoFrame " + Hex(thr)); break; }
+                        if (FAILED(thr))
+                        {
+                            // Can happen just before the first frame or while the decoders swap: only give up if it keeps happening.
+                            if (++transferFailures >= 60 && !faulted.exchange(true)) Log(L"Video stopped: TransferVideoFrame " + Hex(thr));
+                            break;
+                        }
+                        transferFailures = 0;
                         done.insert(t.tex);
+                        finished = false;
                     }
-                    if (t.gdi) Blit(t);
+                    if (t.mode == Output::D3d9)
+                    {
+                        if (!finished) { FinishFrame(); finished = true; }
+                        HRESULT hr = Present9(t);
+                        if (hr == D3DERR_DEVICELOST || hr == D3DERR_DEVICEHUNG || hr == D3DERR_DEVICEREMOVED) { if (!faulted.exchange(true)) Log(L"Video stopped: Direct3D 9 " + Hex(hr)); break; }
+                    }
+                    else if (t.gdi) Blit(t);
                     else
                     {
                         HRESULT hr = t.swap->Present(0, 0);
@@ -965,9 +1115,13 @@ private:
         for (auto& t : targets)
         {
             SafeRelease(t->rtv); SafeRelease(t->surface); SafeRelease(t->tex); SafeRelease(t->swap);
+            SafeRelease(t->swap9); SafeRelease(t->tex9);
         }
         targets.clear();
         for (int i = 0; i < 2; i++) SafeRelease(notify[i]);
+        SafeRelease(query);
+        SafeRelease(dev9);
+        SafeRelease(d3d9);
         SafeRelease(manager);
         SafeRelease(factory);
         SafeRelease(context);
@@ -1092,10 +1246,16 @@ public:
         SetTimer(control, 2, 60 * 1000, nullptr);   // first resource reading after a minute
     }
 
+    // While the output test runs, every screen uses the method being tried.
+    bool testing = false;
+    Output testOutput = Output::Auto;
+    bool testLayered = false;
+
     void Rebuild()
     {
         StopAll();
         settings = Settings::Load();
+        prefs = PlayerPrefs::Load();
         auto screens = Screens();
         std::vector<std::pair<Screen, wstring>> wanted;
         for (auto& s : screens)
@@ -1133,7 +1293,7 @@ public:
                 catch (const Failure& f) { Log(L"The video couldn't start: " + f.what + L" " + Hex(f.hr)); }
             }
             if (!sv) { DestroyWindow(host->hwnd); continue; }
-            try { sv->AddTarget(host.get(), host->hwnd); host->shared = sv; }
+            try { sv->AddTarget(host.get(), host->hwnd, testing ? testOutput : prefs.output); host->shared = sv; }
             catch (const Failure& f) { Log(L"This screen couldn't show the video: " + f.what + L" " + Hex(f.hr)); DestroyWindow(host->hwnd); continue; }
             hosts.push_back(std::move(host));
         }
@@ -1147,6 +1307,25 @@ public:
         Watch();
     }
 
+    int Finish(int code)
+    {
+        testing = false;
+        StopAll();
+        exitCode = code;
+        return code;
+    }
+
+    void Pump(DWORD ms)
+    {
+        ULONGLONG until = GetTickCount64() + ms;
+        MSG msg;
+        while (GetTickCount64() < until)
+        {
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+            Sleep(10);
+        }
+    }
+
     void StopAll()
     {
         for (auto* sv : shared) delete sv;   // stops its thread first
@@ -1156,6 +1335,58 @@ public:
     }
 
     void SetUserPause(bool p) { userPause = p; Watch(); }
+
+    // Tries each way of drawing the video and asks which one moves. Exit code: 10 = found one and the user wants
+    // the C++ player from now on, 11 = found one, 12 = none worked or the test was stopped.
+    int RunOutputTest()
+    {
+        KillTimer(control, 1); KillTimer(control, 2); KillTimer(control, 3);
+        DesktopInfo desk;
+        settings = Settings::Load();
+        bool modern = FindDesktop(settings.desktopMode, desk) && desk.modern;
+        struct Way { Output o; bool layered; const wchar_t* name; };
+        std::vector<Way> ways = { { Output::Dxgi, false, L"DXGI" }, { Output::D3d9, false, L"Direct3D 9" }, { Output::Gdi, false, L"GDI" } };
+        if (modern)
+        {
+            ways.push_back({ Output::D3d9, true, L"Direct3D 9, layered window" });
+            ways.push_back({ Output::Gdi, true, L"GDI, layered window" });
+            ways.push_back({ Output::Dxgi, true, L"DXGI, layered window" });
+        }
+        Log(L"Output test started (" + std::to_wstring(ways.size()) + L" ways to try).");
+        wstring intro = L"LiteWall will try " + std::to_wstring(ways.size()) + L" ways of drawing your wallpaper, 8 seconds each, and ask after each one whether the video was moving.\n\n"
+            L"After you press OK, show your desktop (press Windows+D) and watch the wallpaper.";
+        if (MessageBoxW(nullptr, intro.c_str(), L"LiteWall - find the best way to show the video", MB_OKCANCEL | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND) != IDOK)
+            return Finish(12);
+        for (size_t i = 0; i < ways.size(); i++)
+        {
+            testing = true;
+            testOutput = ways[i].o;
+            testLayered = ways[i].layered;
+            Rebuild();
+            for (auto* sv : shared) sv->SetPausedAll(false);
+            Pump(8000);
+            wchar_t q[300];
+            swprintf(q, 300, L"Try %d of %d (%s):\n\nWas the video MOVING on your screens just now?\n\nYes = it played smoothly\nNo = still picture, black, or nothing changed\nCancel = stop testing",
+                (int)i + 1, (int)ways.size(), ways[i].name);
+            int answer = MessageBoxW(nullptr, q, L"LiteWall - find the best way to show the video", MB_YESNOCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND);
+            Log(wstring(L"Output test: ") + ways[i].name + L" -> " + (answer == IDYES ? L"moving" : answer == IDNO ? L"not moving" : L"stopped"));
+            if (answer == IDCANCEL) break;
+            if (answer == IDYES)
+            {
+                prefs.output = ways[i].o;
+                prefs.layered = ways[i].layered ? 1 : 0;
+                prefs.Save();
+                testing = false;
+                int use = MessageBoxW(nullptr, L"Found one that works, and saved it.\n\nUse the new C++ video player from now on? (You can change this in Options.)",
+                    L"LiteWall", MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
+                return Finish(use == IDYES ? 10 : 11);
+            }
+        }
+        testing = false;
+        MessageBoxW(nullptr, L"None of them worked on this PC, so LiteWall will keep using its own player. Your log has the details for Claude.",
+            L"LiteWall", MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
+        return Finish(12);
+    }
 
     void OnTimer(UINT_PTR id)
     {
@@ -1191,6 +1422,7 @@ public:
 
 private:
     Settings settings;
+    PlayerPrefs prefs;
     std::vector<std::unique_ptr<Host>> hosts;
     std::vector<SharedVideo*> shared;
     int attachRetries = 0;
@@ -1209,7 +1441,8 @@ private:
             x, y, w, hh, d.parent, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!h.hwnd) { Log(L"Couldn't create the video window (" + std::to_wstring(GetLastError()) + L")."); return false; }
         SetWindowLongPtrW(h.hwnd, GWLP_USERDATA, (LONG_PTR)&h);
-        if (d.modern && settings.modernLayered)
+        bool layered = testing ? testLayered : prefs.layered != -1 ? prefs.layered == 1 : settings.modernLayered;
+        if (d.modern && layered)
         {
             SetWindowLongPtrW(h.hwnd, GWL_EXSTYLE, GetWindowLongPtrW(h.hwnd, GWL_EXSTYLE) | WS_EX_LAYERED);
             SetLayeredWindowAttributes(h.hwnd, 0, 255, LWA_ALPHA);
@@ -1330,13 +1563,14 @@ static int SelfTest(const wstring& video, const wstring& resultPath)
         o.file = video;
         SharedVideo sv(video, o);
         say(L"engine: created");
-        HWND w[2];
-        for (int i = 0; i < 2; i++)
+        HWND w[3];
+        for (int i = 0; i < 3; i++)
         {
-            w[i] = CreateWindowExW(WS_EX_TOPMOST | (i == 1 ? WS_EX_LAYERED : 0), kHostClass, L"test", WS_POPUP | WS_VISIBLE,
+            // plain (DXGI), layered (GDI), layered (Direct3D 9)
+            w[i] = CreateWindowExW(WS_EX_TOPMOST | (i >= 1 ? WS_EX_LAYERED : 0), kHostClass, L"test", WS_POPUP | WS_VISIBLE,
                 20 + i * 340, 20, 320, 180, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-            if (i == 1) SetLayeredWindowAttributes(w[i], 0, 255, LWA_ALPHA);
-            sv.AddTarget((void*)(INT_PTR)(i + 1), w[i]);
+            if (i >= 1) SetLayeredWindowAttributes(w[i], 0, 255, LWA_ALPHA);
+            sv.AddTarget((void*)(INT_PTR)(i + 1), w[i], i == 2 ? Output::D3d9 : Output::Auto);
         }
         sv.Begin();
         auto pump = [](DWORD ms)
@@ -1424,6 +1658,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     player.parentPid = parentPid;
     if (parentPid) player.parentProcess = OpenProcess(SYNCHRONIZE, FALSE, parentPid);
     Log(wstring(L"LiteWall player ") + kVersion + L" (C++) starting.");
+    for (int i = 1; i < argc; i++)
+        if (wcscmp(argv[i], L"--output-test") == 0)
+        {
+            int code = player.RunOutputTest();
+            g_player = nullptr;
+            WTSUnRegisterSessionNotification(control);
+            DestroyWindow(control);
+            Log(L"Output test finished (code " + std::to_wstring(code) + L").");
+            CoUninitialize();
+            ReleaseMutex(single);
+            return code;
+        }
     player.Start();
 
     MSG msg;

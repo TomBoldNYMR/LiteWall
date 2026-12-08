@@ -35,9 +35,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("LiteWall")]
 [assembly: System.Reflection.AssemblyProduct("LiteWall")]
-[assembly: System.Reflection.AssemblyVersion("1.10.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.10.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.10.0")]
+[assembly: System.Reflection.AssemblyVersion("1.11.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.11.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.11.0")]
 
 namespace LiteWall
 {
@@ -3912,6 +3912,7 @@ namespace LiteWall
 
         public void Rebuild()
         {
+            if (nativeTesting) return;   // the output test has the screens
             StopAll();
 
             if (UseNative)
@@ -4080,6 +4081,7 @@ namespace LiteWall
                 try { code = native.ExitCode; } catch { }
                 try { native.Dispose(); } catch { }
                 native = null;
+                if (nativeTesting) { OutputTestDone(code); return; }
                 if (nativeStopping) return;
                 nativeFailed = true;
                 LiteLog.Write("The C++ video player stopped" + (code == 3 ? " after the video kept failing" : code == 2 ? " because it couldn't find the desktop" : " unexpectedly (code " + code + ")")
@@ -4091,6 +4093,32 @@ namespace LiteWall
             {
                 if (Native.PostMessage(NativeWindow(), WM_PLAYER_PAUSE, new IntPtr(manualPause ? 1 : 0), IntPtr.Zero)) nativePauseSent = manualPause;
             }
+        }
+
+        // The C++ player tries each way of drawing the video and asks which one moves (see LiteWallPlayer.cpp).
+        bool nativeTesting;
+
+        public void StartOutputTest()
+        {
+            if (nativeTesting) return;
+            StopAll();
+            StopNative();
+            try
+            {
+                native = Process.Start(new ProcessStartInfo(NativePath, "--parent " + Process.GetCurrentProcess().Id + " --output-test") { UseShellExecute = false });
+                nativeTesting = true;
+                nativeStopping = false;
+                LiteLog.Write("Started the video output test.");
+            }
+            catch (Exception ex) { LiteLog.Write("The output test couldn't start: " + ex.Message); Rebuild(); }
+        }
+
+        void OutputTestDone(int code)
+        {
+            nativeTesting = false;
+            if (code == 10) { S.NativePlayer = true; nativeFailed = false; S.Save(); }
+            LiteLog.Write("Output test finished: " + (code == 10 ? "found a way that works; using the C++ player." : code == 11 ? "found a way that works." : "nothing chosen."));
+            Rebuild();
         }
 
         public void NativeSwitched()
@@ -4509,6 +4537,8 @@ namespace LiteWall
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add(new ToolStripMenuItem("Start with Windows", null, delegate { StartWithWindows = !StartWithWindows; }) { Checked = StartWithWindows });
             m.Items.Add(new ToolStripMenuItem("Reattach to desktop", null, delegate { attachRetries = 0; Rebuild(); }));
+            if (NativePlayerInstalled)
+                m.Items.Add(new ToolStripMenuItem("Find the best way to show the video\u2026", null, delegate { StartOutputTest(); }));
             m.Items.Add(new ToolStripMenuItem(Updates != null && Updates.HasPending ? "Install update now" : "Check for updates", null,
                 delegate { if (Updates.HasPending) Updates.Install(); else Updates.Check(true); }));
             m.Items.Add(new ToolStripMenuItem("LiteWall " + Updater.VersionText) { Enabled = false });

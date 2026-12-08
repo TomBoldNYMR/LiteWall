@@ -2,6 +2,11 @@
 
 Each release's notes on GitHub come from its section here.
 
+## 1.11.0
+- C++ player: fixed it giving up straight away (it tried to draw before the first frame was ready).
+- C++ player: can now draw the video the same way Windows' own video renderer does (Direct3D 9), for desktops where the newer ways show a still picture.
+- New tray menu item "Find the best way to show the video...": tries each way of drawing for 8 seconds and asks whether the video moved, then remembers the one that works.
+
 ## 1.10.0
 - New: a C++ video player (LiteWallPlayer.exe), the first part of rewriting LiteWall in C++. Try it under Options > General > "Use the new C++ video player". It plays your wallpaper with the shared decoder and smooth looping, using less memory and CPU than the player inside LiteWall.
 - If the C++ player has a problem, LiteWall notices within seconds and plays the video itself again, so the wallpaper keeps going. Nothing to reinstall either way.

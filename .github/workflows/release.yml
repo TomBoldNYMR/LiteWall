@@ -95,7 +95,7 @@ jobs:
         run: |
           cd player
           rc /nologo /fo LiteWallPlayer.res LiteWallPlayer.rc || exit /b 1
-          cl /nologo /O2 /EHsc /std:c++17 /MT /W3 /DUNICODE /D_UNICODE LiteWallPlayer.cpp LiteWallPlayer.res /link /SUBSYSTEM:WINDOWS /OUT:..\prebuilt\LiteWallPlayer.exe d3d11.lib dxgi.lib mfplat.lib dwmapi.lib ole32.lib oleaut32.lib user32.lib gdi32.lib wtsapi32.lib bcrypt.lib winmm.lib psapi.lib shell32.lib uuid.lib || exit /b 1
+          cl /nologo /O2 /EHsc /std:c++17 /MT /W3 /DUNICODE /D_UNICODE LiteWallPlayer.cpp LiteWallPlayer.res /link /SUBSYSTEM:WINDOWS /OUT:..\prebuilt\LiteWallPlayer.exe d3d11.lib d3d9.lib dxgi.lib mfplat.lib dwmapi.lib ole32.lib oleaut32.lib user32.lib gdi32.lib wtsapi32.lib bcrypt.lib winmm.lib psapi.lib shell32.lib uuid.lib || exit /b 1
           dir ..\prebuilt
 
       - uses: actions/upload-artifact@v4
