@@ -35,9 +35,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("LiteWall")]
 [assembly: System.Reflection.AssemblyProduct("LiteWall")]
-[assembly: System.Reflection.AssemblyVersion("1.6.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.6.2.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.6.2")]
+[assembly: System.Reflection.AssemblyVersion("1.7.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.7.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.7.0")]
 
 namespace LiteWall
 {
@@ -657,6 +657,118 @@ namespace LiteWall
         }
     }
 
+    // ------------------------------------------------------------------ lighter copies of videos bigger than the screens
+    //
+    // A 4K video on 1080p screens makes the decoder do four times the work (and memory) for nothing.
+    // The converter built into Windows (Windows.Media.Transcoding) makes a copy sized to the screens,
+    // using the graphics card's encoder where it can. The original file is never changed; copies live in
+    // %LOCALAPPDATA%\LiteWall\optimised. Builds made without the Windows SDK leave this feature out.
+#if WINRT
+    static class Optimiser
+    {
+        public static bool Available { get { return true; } }
+
+        public static async System.Threading.Tasks.Task Run(string source, string dest, Size size, Action<int> progress)
+        {
+            var src = await global::Windows.Storage.StorageFile.GetFileFromPathAsync(source);
+            var srcProfile = await global::Windows.Media.MediaProperties.MediaEncodingProfile.CreateFromFileAsync(src);
+
+            Directory.CreateDirectory(Path.GetDirectoryName(dest));
+            var folder = await global::Windows.Storage.StorageFolder.GetFolderFromPathAsync(Path.GetDirectoryName(dest));
+            var part = await folder.CreateFileAsync(Path.GetFileName(dest) + ".part",
+                global::Windows.Storage.CreationCollisionOption.ReplaceExisting);
+
+            var profile = global::Windows.Media.MediaProperties.MediaEncodingProfile.CreateMp4(
+                global::Windows.Media.MediaProperties.VideoEncodingQuality.HD1080p);
+            profile.Video.Width = (uint)size.Width;
+            profile.Video.Height = (uint)size.Height;
+            uint num = 30, den = 1;
+            if (srcProfile.Video != null && srcProfile.Video.FrameRate.Numerator > 0 && srcProfile.Video.FrameRate.Denominator > 0)
+            {
+                num = srcProfile.Video.FrameRate.Numerator;
+                den = srcProfile.Video.FrameRate.Denominator;
+            }
+            profile.Video.FrameRate.Numerator = num;
+            profile.Video.FrameRate.Denominator = den;
+            profile.Video.PixelAspectRatio.Numerator = 1;
+            profile.Video.PixelAspectRatio.Denominator = 1;
+            double fps = (double)num / den;
+            // About 0.08 bits per pixel: plenty for a wallpaper (around 10 Mbit/s for 1080p at 60 fps).
+            profile.Video.Bitrate = (uint)Math.Max(3000000, Math.Min(16000000, size.Width * (double)size.Height * fps * 0.08));
+            profile.Audio = srcProfile.Audio != null
+                ? global::Windows.Media.MediaProperties.AudioEncodingProperties.CreateAac(48000, 2, 160000)
+                : null;
+
+            var transcoder = new global::Windows.Media.Transcoding.MediaTranscoder { HardwareAccelerationEnabled = true };
+            var prepared = await transcoder.PrepareFileTranscodeAsync(src, part, profile);
+            if (!prepared.CanTranscode)
+                throw new Exception("Windows can't convert this video (" + prepared.FailureReason + ").");
+            var op = prepared.TranscodeAsync();
+            op.Progress = delegate(global::Windows.Foundation.IAsyncActionWithProgress<double> info, double p) { progress((int)p); };
+            await op;
+
+            if (File.Exists(dest)) File.Delete(dest);
+            File.Move(part.Path, dest);
+        }
+    }
+#else
+    static class Optimiser
+    {
+        public static bool Available { get { return false; } }
+
+        public static System.Threading.Tasks.Task Run(string source, string dest, Size size, Action<int> progress)
+        {
+            throw new NotSupportedException("This copy of LiteWall was built without the video optimiser.");
+        }
+    }
+#endif
+
+    static class OptimisedCopies
+    {
+        public static string Dir
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LiteWall", "optimised"); }
+        }
+
+        // The copy's file name changes if the original file is replaced, so a stale copy is never played.
+        public static string PathFor(string video)
+        {
+            try
+            {
+                var fi = new FileInfo(video);
+                string key;
+                using (var sha = SHA1.Create())
+                    key = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(
+                        video.ToLowerInvariant() + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks))).Replace("-", "").Substring(0, 16);
+                return Path.Combine(Dir, key + ".mp4");
+            }
+            catch { return null; }
+        }
+
+        public static string ExistingFor(string video)
+        {
+            string p = PathFor(video);
+            return p != null && File.Exists(p) ? p : null;
+        }
+
+        public static void Delete(string video)
+        {
+            try { string p = PathFor(video); if (p != null && File.Exists(p)) File.Delete(p); } catch { }
+        }
+
+        // The size a copy should be: big enough to fill the largest screen, never bigger than the original.
+        // Returns null when the video isn't noticeably bigger than that already.
+        public static Size? TargetFor(Size source)
+        {
+            var screen = Screen.AllScreens.OrderByDescending(s => (long)s.Bounds.Width * s.Bounds.Height).First().Bounds.Size;
+            double scale = Math.Max((double)screen.Width / source.Width, (double)screen.Height / source.Height);
+            if (scale >= 1) return null;
+            int w = (int)Math.Round(source.Width * scale / 2) * 2, h = (int)Math.Round(source.Height * scale / 2) * 2;
+            if ((double)source.Width * source.Height < 1.5 * w * h) return null;
+            return new Size(w, h);
+        }
+    }
+
     // ------------------------------------------------------------------ one video window on one monitor
     class HostForm : Form
     {
@@ -688,6 +800,7 @@ namespace LiteWall
         public readonly Rectangle Bounds;
         public readonly string VideoPath;
         public bool? PausedState;   // what we last told the player (null = unknown)
+        public readonly DateTime StartedAt = DateTime.Now;
         HostForm host;
         MfPlayer mf;
 
@@ -725,7 +838,7 @@ namespace LiteWall
 
             try
             {
-                mf = new MfPlayer(host, VideoPath, o);
+                mf = new MfPlayer(host, o.File ?? VideoPath, o);
                 return true;
             }
             catch (Exception ex)
@@ -775,6 +888,7 @@ namespace LiteWall
 
         readonly string url;
         readonly string anchor;   // which part of the video stays in view when Fill crops
+        readonly Action<Size> reportSize;
         readonly float rate;      // playback speed
 
         public MfPlayer(Form host, string url, PlaybackOptions o)
@@ -783,6 +897,7 @@ namespace LiteWall
             this.url = url;
             scale = o.Scale;
             anchor = o.Anchor ?? "center";
+            reportSize = o.ReportSize;
             rate = o.Rate <= 0 ? 1f : o.Rate;
             vol = Math.Max(0, Math.Min(100, o.Volume)) / 100f;
             mute = o.Mute;
@@ -817,7 +932,16 @@ namespace LiteWall
                 {
                     openedAt = DateTime.Now;
                     string size = "";
-                    try { Mf.SIZE v, ar; if (player.GetNativeVideoSize(out v, out ar) == 0) size = v.cx + "x" + v.cy + ", "; } catch { }
+                    try
+                    {
+                        Mf.SIZE v, ar;
+                        if (player.GetNativeVideoSize(out v, out ar) == 0)
+                        {
+                            size = v.cx + "x" + v.cy + ", ";
+                            if (reportSize != null && v.cx > 0 && v.cy > 0) reportSize(new Size(v.cx, v.cy));
+                        }
+                    }
+                    catch { }
                     long bytes = 0;
                     try { bytes = new FileInfo(url).Length; } catch { }
                     fileBytes = bytes;
@@ -2800,6 +2924,7 @@ namespace LiteWall
 
         public void RemoveFromLibrary(string path)
         {
+            OptimisedCopies.Delete(path);
             VideoSettingsStore.Remove(path);
             S.Library.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
             foreach (var k in S.Video.Keys.ToList())
@@ -2883,6 +3008,7 @@ namespace LiteWall
                     p.PausedState = pause;
                 }
             }
+            CheckOptimise();
         }
 
         HashSet<string> CoveredScreens()
@@ -2921,14 +3047,18 @@ namespace LiteWall
         {
             var v = VideoSettingsStore.Get(path);
             bool sound = v.Sound ?? S.Sound;
-            return new PlaybackOptions
+            var o = new PlaybackOptions
             {
                 Scale = v.Scale ?? S.Scale,
                 Anchor = v.Anchor ?? "center",
                 Mute = !sound,
                 Volume = v.Sound == true ? v.Volume : S.Volume,
-                Rate = (float)v.Speed
+                Rate = (float)v.Speed,
+                File = v.Optimise == true ? (OptimisedCopies.ExistingFor(path) ?? path) : path
             };
+            if (string.Equals(o.File, path, StringComparison.OrdinalIgnoreCase))
+                o.ReportSize = delegate(Size sz) { videoSizes[path] = sz; };
+            return o;
         }
 
         public string DisplayName(string path)
@@ -2938,6 +3068,145 @@ namespace LiteWall
         }
 
         public bool IsPaused { get { return manualPause; } }
+
+        // ---------- optimised copies
+        readonly Dictionary<string, Size> videoSizes = new Dictionary<string, Size>(StringComparer.OrdinalIgnoreCase);
+        readonly HashSet<string> askedOptimise = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string optimising;
+        int optimiseProgress;
+        bool askingOptimise;
+
+        // Once a video has played for a minute: if it's much bigger than the screens, offer a lighter copy.
+        void CheckOptimise()
+        {
+            if (!Optimiser.Available || optimising != null || askingOptimise || players.Count == 0) return;
+            foreach (var p in players.ToList())
+            {
+                if (p.PausedState != false || (DateTime.Now - p.StartedAt).TotalSeconds < 60) continue;
+                string path = p.VideoPath;
+                if (askedOptimise.Contains(path)) continue;
+                var v = VideoSettingsStore.Get(path);
+                Size src;
+                bool known = videoSizes.TryGetValue(path, out src);
+                if (v.Optimise == false) { askedOptimise.Add(path); continue; }
+                if (v.Optimise == true)
+                {
+                    // Chosen before, but the copy is missing (e.g. the original was replaced): make a new one quietly.
+                    askedOptimise.Add(path);
+                    if (OptimisedCopies.ExistingFor(path) == null && known)
+                    {
+                        var t = OptimisedCopies.TargetFor(src);
+                        if (t != null) StartOptimise(path, t.Value, false);
+                    }
+                    return;
+                }
+                if (!known) continue;
+                var target = OptimisedCopies.TargetFor(src);
+                if (target == null) { askedOptimise.Add(path); continue; }
+                if (ForegroundIsFullscreen()) continue;   // ask later, not over a game
+                askedOptimise.Add(path);
+                AskOptimise(path, src, target.Value);
+                return;
+            }
+        }
+
+        void AskOptimise(string path, Size src, Size target)
+        {
+            askingOptimise = true;
+            try
+            {
+                int screens = players.Count(p => string.Equals(p.VideoPath, path, StringComparison.OrdinalIgnoreCase));
+                string label = src.Width >= 3800 ? "4K" : src.Width + "\u00D7" + src.Height;
+                double factor = (double)src.Width * src.Height / ((double)target.Width * target.Height);
+                string msg = "\u201C" + DisplayName(path) + "\u201D is a " + label + " video (" + src.Width + "\u00D7" + src.Height + "), but your screens are "
+                    + target.Width + "\u00D7" + target.Height + ". LiteWall is decoding about " + Math.Round(factor) + " times more picture than they can show"
+                    + (screens > 1 ? ", on each of your " + screens + " screens." : ".")
+                    + "\n\nMake a lighter " + target.Width + "\u00D7" + target.Height + " copy for LiteWall to play? It looks the same on your screens, "
+                    + "takes about a minute, and uses much less memory and disk. Your original file isn't changed.";
+                var answer = AskOnTop(msg, "Optimise this video?", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (answer == DialogResult.Yes) StartOptimise(path, target, true);
+                else
+                {
+                    var v = VideoSettingsStore.Get(path);
+                    v.Optimise = false;
+                    VideoSettingsStore.Set(path, v);
+                    LiteLog.Write("Optimising " + Path.GetFileName(path) + " declined.");
+                }
+            }
+            finally { askingOptimise = false; }
+        }
+
+        public void StartOptimise(string path, Size target, bool tell)
+        {
+            if (!Optimiser.Available || optimising != null) return;
+            string dest = OptimisedCopies.PathFor(path);
+            if (dest == null) return;
+            optimising = path;
+            optimiseProgress = 0;
+            UpdateTrayText();
+            LiteLog.Write("Optimising " + Path.GetFileName(path) + " to " + target.Width + "x" + target.Height + "...");
+            var started = DateTime.Now;
+            System.Threading.Tasks.Task task;
+            try
+            {
+                task = Optimiser.Run(path, dest, target, delegate(int pct) { RunOnUi(delegate { optimiseProgress = pct; UpdateTrayText(); }); });
+            }
+            catch (Exception ex) { OptimiseDone(path, dest, target, ex, started, tell); return; }
+            task.ContinueWith(delegate(System.Threading.Tasks.Task t) { RunOnUi(delegate { OptimiseDone(path, dest, target, t.Exception, started, tell); }); });
+        }
+
+        void OptimiseDone(string path, string dest, Size target, Exception error, DateTime started, bool tell)
+        {
+            optimising = null;
+            UpdateTrayText();
+            if (error != null)
+            {
+                var inner = error is AggregateException ? ((AggregateException)error).Flatten().InnerException ?? error : error;
+                LiteLog.Write("Optimising " + Path.GetFileName(path) + " failed: " + inner.Message);
+                try { if (File.Exists(dest + ".part")) File.Delete(dest + ".part"); } catch { }
+                if (tell) Notify("Couldn't optimise " + DisplayName(path), inner.Message, null);
+                return;
+            }
+            long before = 0, after = 0;
+            try { before = new FileInfo(path).Length; after = new FileInfo(dest).Length; } catch { }
+            LiteLog.Write("Optimised copy ready in " + Math.Round((DateTime.Now - started).TotalSeconds) + " s: "
+                + (before / 1048576) + " MB -> " + (after / 1048576) + " MB (" + target.Width + "x" + target.Height + ").");
+            var v = VideoSettingsStore.Get(path);
+            v.Optimise = true;
+            VideoSettingsStore.Set(path, v);
+            Rebuild();
+            if (tell) Notify(DisplayName(path) + " optimised", "LiteWall now plays a " + target.Width + "\u00D7" + target.Height + " copy. Your original file is unchanged.", null);
+            var once = new System.Windows.Forms.Timer { Interval = 60 * 1000 };   // a reading a minute later shows the difference
+            once.Tick += delegate { once.Stop(); once.Dispose(); LogResources(); };
+            once.Start();
+        }
+
+        public bool IsOptimised(string path) { return VideoSettingsStore.Get(path).Optimise == true && OptimisedCopies.ExistingFor(path) != null; }
+
+        public bool CanOptimise(string path)
+        {
+            Size s;
+            return Optimiser.Available && optimising == null && videoSizes.TryGetValue(path, out s)
+                && OptimisedCopies.TargetFor(s) != null && OptimisedCopies.ExistingFor(path) == null;
+        }
+
+        public void OptimiseNow(string path)
+        {
+            Size s;
+            if (!videoSizes.TryGetValue(path, out s)) return;
+            var t = OptimisedCopies.TargetFor(s);
+            if (t != null) StartOptimise(path, t.Value, true);
+        }
+
+        public void UseOriginal(string path)
+        {
+            var v = VideoSettingsStore.Get(path);
+            v.Optimise = false;
+            VideoSettingsStore.Set(path, v);
+            OptimisedCopies.Delete(path);
+            askedOptimise.Add(path);
+            Rebuild();
+        }
 
         // One line in the log: memory and disk use, so we can see where resources go (and whether they grow).
         void LogResources()
@@ -3108,7 +3377,8 @@ namespace LiteWall
         void UpdateTrayText()
         {
             string t;
-            if (players.Count == 0) t = "LiteWall - no video set";
+            if (optimising != null) t = "LiteWall - optimising " + DisplayName(optimising) + " " + optimiseProgress + "%";
+            else if (players.Count == 0) t = "LiteWall - no video set";
             else if (manualPause) t = "LiteWall - paused";
             else t = "LiteWall - playing on " + players.Count + " monitor" + (players.Count == 1 ? "" : "s");
             tray.Text = t.Length > 63 ? t.Substring(0, 63) : t;
@@ -3637,11 +3907,12 @@ namespace LiteWall
         public string Anchor = "center"; // which part stays in view when Fill crops: center | top | bottom | left | right
         public double Speed = 1.0;       // 0.25 - 2.0
         public bool? Sound;              // null = use the default
+        public bool? Optimise;           // play a lighter copy sized to the screens (null = not asked yet)
         public int Volume = 40;          // used when Sound is on
 
         public bool IsDefault
         {
-            get { return string.IsNullOrEmpty(Name) && Scale == null && Anchor == "center" && Math.Abs(Speed - 1.0) < 0.001 && Sound == null; }
+            get { return string.IsNullOrEmpty(Name) && Scale == null && Anchor == "center" && Math.Abs(Speed - 1.0) < 0.001 && Sound == null && Optimise == null; }
         }
 
         public VideoSettings Copy() { return (VideoSettings)MemberwiseClone(); }
@@ -3675,6 +3946,7 @@ namespace LiteWall
                     if (double.TryParse(f[4], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out sp))
                         v.Speed = Math.Max(0.25, Math.Min(2.0, sp));
                     if (int.TryParse(f[6], out vol)) v.Volume = Math.Max(0, Math.Min(100, vol));
+                    if (f.Length >= 8) v.Optimise = f[7] == "1" ? true : f[7] == "0" ? (bool?)false : null;
                     map[f[0]] = v;
                 }
             }
@@ -3712,7 +3984,8 @@ namespace LiteWall
                     kv.Value.Anchor ?? "center",
                     kv.Value.Speed.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture),
                     kv.Value.Sound == null ? "" : kv.Value.Sound.Value ? "1" : "0",
-                    kv.Value.Volume.ToString()
+                    kv.Value.Volume.ToString(),
+                    kv.Value.Optimise == null ? "" : kv.Value.Optimise.Value ? "1" : "0"
                 })).ToArray();
                 File.WriteAllLines(FilePath, lines, Encoding.UTF8);
             }
@@ -3727,6 +4000,8 @@ namespace LiteWall
         public bool Mute = true;
         public int Volume = 40;
         public float Rate = 1f;
+        public string File;               // what to open: the video, or its optimised copy
+        public Action<Size> ReportSize;   // told the original video's size once it opens
     }
 
     // ------------------------------------------------------------------ "Edit settings" for one video (right-click a tile)
@@ -4138,6 +4413,13 @@ namespace LiteWall
                 }
                 m.Items.Add(on);
                 m.Items.Add(new ToolStripSeparator());
+                if (Optimiser.Available)
+                {
+                    if (app.IsOptimised(t.Path))
+                        m.Items.Add(Dark.Item("Use the original file", delegate { app.UseOriginal(t.Path); RefreshTiles(); }));
+                    else if (app.CanOptimise(t.Path))
+                        m.Items.Add(Dark.Item("Optimise for my screens", delegate { app.OptimiseNow(t.Path); }));
+                }
                 m.Items.Add(Dark.Item("Edit settings\u2026", delegate { EditSettings(t); }));
                 m.Items.Add(Dark.Item("Show in folder", delegate
                 {

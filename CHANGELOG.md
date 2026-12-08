@@ -2,6 +2,11 @@
 
 Each release's notes on GitHub come from its section here.
 
+## 1.7.0
+- Much lighter on big videos. When a video is bigger than your screens (for example 4K on 1080p monitors), LiteWall offers once to make a lighter copy sized to your screens. It looks the same but uses far less memory, disk and CPU. Your original file is never changed.
+- Right-click a video in the library to "Optimise for my screens" or go back to "Use the original file".
+- While a copy is being made, the tray icon shows its progress.
+
 ## 1.6.2
 
 - LiteWall's log now records how much memory and disk it's using every few minutes, plus each video's resolution and bitrate, to track down why it can use more resources than it should. Nothing leaves your PC; it's the same local log file as before.

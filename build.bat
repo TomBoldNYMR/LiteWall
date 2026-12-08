@@ -10,8 +10,13 @@ if not exist "%CSC%" (
   exit /b 1
 )
 
+for %%I in ("%CSC%") do set "FW=%%~dpI"
+set "MD=%WINDIR%\System32\WinMetadata"
+set "WINRT=/define:WINRT /r:"%MD%\Windows.Foundation.winmd" /r:"%MD%\Windows.Media.winmd" /r:"%MD%\Windows.Storage.winmd" /r:"%FW%System.Runtime.dll" /r:"%FW%System.Threading.Tasks.dll" /r:"%FW%System.Runtime.WindowsRuntime.dll" /r:"%FW%System.Runtime.InteropServices.WindowsRuntime.dll""
+if not exist "%MD%\Windows.Media.winmd" set "WINRT="
+
 "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /codepage:65001 /win32icon:LiteWall.ico /out:LiteWall.exe ^
-  /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll ^
+  /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll %WINRT% ^
   LiteWall.cs
 
 if errorlevel 1 (

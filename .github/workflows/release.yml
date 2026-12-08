@@ -71,11 +71,18 @@ jobs:
           [IO.File]::WriteAllText($cs, $src, (New-Object Text.UTF8Encoding $false))
           Select-String -Path $cs -Pattern 'const string BakedRepo' | ForEach-Object { "Baked: " + $_.Line.Trim() }
 
-          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-          & $csc /nologo /target:winexe /optimize+ /platform:anycpu /codepage:65001 `
+          $fw = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
+          $md = Join-Path $env:WINDIR 'System32\WinMetadata'
+          $csc = Join-Path $fw 'csc.exe'
+          # WINRT turns on the video optimiser, which uses Windows' own converter (Windows.Media.Transcoding).
+          $winrt = @(
+            "/r:$md\Windows.Foundation.winmd", "/r:$md\Windows.Media.winmd", "/r:$md\Windows.Storage.winmd",
+            "/r:$fw\System.Runtime.dll", "/r:$fw\System.Threading.Tasks.dll",
+            "/r:$fw\System.Runtime.WindowsRuntime.dll", "/r:$fw\System.Runtime.InteropServices.WindowsRuntime.dll")
+          & $csc /nologo /target:winexe /optimize+ /platform:anycpu /codepage:65001 /define:WINRT `
             "/win32icon:$ico" "/out:$exe" `
             /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
-            "$cs"
+            @winrt "$cs"
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Get-Item $exe | Format-List FullName, Length
 
