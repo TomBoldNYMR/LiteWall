@@ -836,8 +836,8 @@ namespace LiteWall
                     {
                         loggedLoop = true;
                         double secs = (DateTime.Now - openedAt).TotalSeconds;
-                        string rate = secs > 1 && fileBytes > 0 ? ", about " + Math.Round(fileBytes * 8 / secs / 1e6) + " Mbit/s" : "";
-                        LiteLog.Write("Video reached its end after about " + Math.Round(secs) + " s" + rate + "; looping.");
+                        string bitrate = secs > 1 && fileBytes > 0 ? ", about " + Math.Round(fileBytes * 8 / secs / 1e6) + " Mbit/s" : "";
+                        LiteLog.Write("Video reached its end after about " + Math.Round(secs) + " s" + bitrate + "; looping.");
                     }
                     player.Play();
                     if (Math.Abs(rate - 1f) > 0.001f) player.SetRate(rate);
