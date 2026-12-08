@@ -54,7 +54,7 @@ jobs:
           $exe = if ('${{ matrix.os }}' -eq 'windows-11-arm') { "LiteWallPlayer-arm64.exe" } else { "LiteWallPlayer-x64.exe" }
           $bin = "$root\bin\$exe"
           "---- probe";  & cmd /c "`"$bin`" --probe `"$root\test\moving_audio.mp4`""
-          "---- repeat x4"; & cmd /c "`"$bin`" --repeat `"$root\test\moving_audio.mp4`" `"$root\out\long.mp4`" 4" | Select-Object -Last 3
+          "---- repeat x4"; & cmd /c "`"$bin`" --repeat `"$root\test\moving_audio.mp4`" `"$root\out\long.mp4`" 4" | Select-Object -Last 7
           "---- probe long"; & cmd /c "`"$bin`" --probe `"$root\out\long.mp4`""
           Get-Item "$root\out\long.mp4" -ErrorAction SilentlyContinue | Format-List Name, Length
           $env:LITEWALL_TEST_D3D9 = '1'

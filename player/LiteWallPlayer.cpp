@@ -1828,13 +1828,20 @@ static int Repeat(const wstring& src, const wstring& dst, int times)
         {
             if (n > 0)
             {
-                PROPVARIANT start;
-                InitPropVariantFromInt64(0, &start);
-                hr = r->SetCurrentPosition(GUID_NULL, start);
-                PropVariantClear(&start);
-                Check(hr, L"go back to the start");
+                // A fresh reader for each copy (more dependable than seeking back to the start).
+                r->Release(); r = nullptr;
+                Check(MFCreateSourceReaderFromURL(src.c_str(), nullptr, &r), L"open the video again");
+                for (DWORD i = 0;; i++)
+                {
+                    IMFMediaType* t = nullptr;
+                    HRESULT h2 = r->GetNativeMediaType(i, 0, &t);
+                    if (h2 == MF_E_INVALIDSTREAMNUMBER) break;
+                    if (SUCCEEDED(h2)) t->Release();
+                    r->SetStreamSelection(i, map.count(i) > 0);
+                }
             }
             LONGLONG end = 0;
+            std::map<DWORD, int> counts;
             std::set<DWORD> ended;
             while (ended.size() < map.size())
             {
@@ -1850,6 +1857,7 @@ static int Repeat(const wstring& src, const wstring& dst, int times)
                     LONGLONG dur = 0;
                     sample->GetSampleDuration(&dur);
                     if (ts + dur > end) end = ts + dur;
+                    counts[stream]++;
                     sample->SetSampleTime(ts + offset);
                     sample->SetUINT32(MFSampleExtension_Discontinuity, FALSE);
                     hr = w->WriteSample(it->second, sample);
@@ -1859,6 +1867,9 @@ static int Repeat(const wstring& src, const wstring& dst, int times)
                 }
                 sample->Release();
             }
+            std::string info = "info copy " + std::to_string(n + 1) + ":";
+            for (auto& c : counts) info += " stream " + std::to_string(c.first) + " " + std::to_string(c.second) + " samples";
+            Say(info);
             offset += end;   // the next copy starts where this one ended
         }
         Check(w->Finalize(), L"finish the file");
