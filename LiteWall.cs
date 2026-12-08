@@ -668,15 +668,40 @@ namespace LiteWall
     {
         public static bool Available { get { return true; } }
 
+        // Waits for Windows' own async operations without needing the .NET bridge for them.
+        static System.Threading.Tasks.Task<T> Wait<T>(global::Windows.Foundation.IAsyncOperation<T> op)
+        {
+            var tcs = new System.Threading.Tasks.TaskCompletionSource<T>();
+            op.Completed = delegate(global::Windows.Foundation.IAsyncOperation<T> o, global::Windows.Foundation.AsyncStatus st)
+            {
+                if (st == global::Windows.Foundation.AsyncStatus.Completed) tcs.TrySetResult(o.GetResults());
+                else if (st == global::Windows.Foundation.AsyncStatus.Error) tcs.TrySetException(o.ErrorCode ?? new Exception("Windows reported an error."));
+                else tcs.TrySetCanceled();
+            };
+            return tcs.Task;
+        }
+
+        static System.Threading.Tasks.Task Wait(global::Windows.Foundation.IAsyncActionWithProgress<double> op)
+        {
+            var tcs = new System.Threading.Tasks.TaskCompletionSource<bool>();
+            op.Completed = delegate(global::Windows.Foundation.IAsyncActionWithProgress<double> o, global::Windows.Foundation.AsyncStatus st)
+            {
+                if (st == global::Windows.Foundation.AsyncStatus.Completed) tcs.TrySetResult(true);
+                else if (st == global::Windows.Foundation.AsyncStatus.Error) tcs.TrySetException(o.ErrorCode ?? new Exception("Windows reported an error."));
+                else tcs.TrySetCanceled();
+            };
+            return tcs.Task;
+        }
+
         public static async System.Threading.Tasks.Task Run(string source, string dest, Size size, Action<int> progress)
         {
-            var src = await global::Windows.Storage.StorageFile.GetFileFromPathAsync(source);
-            var srcProfile = await global::Windows.Media.MediaProperties.MediaEncodingProfile.CreateFromFileAsync(src);
+            var src = await Wait(global::Windows.Storage.StorageFile.GetFileFromPathAsync(source));
+            var srcProfile = await Wait(global::Windows.Media.MediaProperties.MediaEncodingProfile.CreateFromFileAsync(src));
 
             Directory.CreateDirectory(Path.GetDirectoryName(dest));
-            var folder = await global::Windows.Storage.StorageFolder.GetFolderFromPathAsync(Path.GetDirectoryName(dest));
-            var part = await folder.CreateFileAsync(Path.GetFileName(dest) + ".part",
-                global::Windows.Storage.CreationCollisionOption.ReplaceExisting);
+            var folder = await Wait(global::Windows.Storage.StorageFolder.GetFolderFromPathAsync(Path.GetDirectoryName(dest)));
+            var part = await Wait(folder.CreateFileAsync(Path.GetFileName(dest) + ".part",
+                global::Windows.Storage.CreationCollisionOption.ReplaceExisting));
 
             var profile = global::Windows.Media.MediaProperties.MediaEncodingProfile.CreateMp4(
                 global::Windows.Media.MediaProperties.VideoEncodingQuality.HD1080p);
@@ -700,12 +725,12 @@ namespace LiteWall
                 : null;
 
             var transcoder = new global::Windows.Media.Transcoding.MediaTranscoder { HardwareAccelerationEnabled = true };
-            var prepared = await transcoder.PrepareFileTranscodeAsync(src, part, profile);
+            var prepared = await Wait(transcoder.PrepareFileTranscodeAsync(src, part, profile));
             if (!prepared.CanTranscode)
                 throw new Exception("Windows can't convert this video (" + prepared.FailureReason + ").");
             var op = prepared.TranscodeAsync();
             op.Progress = delegate(global::Windows.Foundation.IAsyncActionWithProgress<double> info, double p) { progress((int)p); };
-            await op;
+            await Wait(op);
 
             if (File.Exists(dest)) File.Delete(dest);
             File.Move(part.Path, dest);
