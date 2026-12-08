@@ -35,9 +35,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("LiteWall")]
 [assembly: System.Reflection.AssemblyProduct("LiteWall")]
-[assembly: System.Reflection.AssemblyVersion("1.7.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.7.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.7.0")]
+[assembly: System.Reflection.AssemblyVersion("1.8.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.8.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.8.0")]
 
 namespace LiteWall
 {
@@ -56,6 +56,13 @@ namespace LiteWall
             };
 
             Native.MakeDpiAware();
+
+            // Diagnostics: check the shared decoder on this PC.  LiteWall.exe --engine-test video.mp4 result.txt
+            if (args.Length >= 3 && string.Equals(args[0], "--engine-test", StringComparison.OrdinalIgnoreCase))
+            {
+                SharedVideo.SelfTest(args[1], args[2]);
+                return;
+            }
 
             // Used by the uninstaller: put the original wallpaper back and quit.
             if (args.Any(a => string.Equals(a, "--restore-wallpaper", StringComparison.OrdinalIgnoreCase)))
@@ -97,6 +104,7 @@ namespace LiteWall
         public bool PauseMaximized = false;
         public bool PauseBattery = true;
         public string DesktopMode = "auto";    // auto | classic | modern  (modern = Win11 24H2+ layout)
+        public bool SharedDecoder = true;      // decode each video once for all the screens showing it
         public bool ModernLayered = false;     // 24H2: layered host. Off by default - the video renderer and
                                                // layered windows don't mix well. Only try 1 if nothing shows.
         // Desktop widgets
@@ -173,6 +181,7 @@ namespace LiteWall
                         case "pausebattery": s.PauseBattery = v == "1"; break;
                         case "desktopmode": s.DesktopMode = v.ToLowerInvariant(); break;
                         case "modernlayered": s.ModernLayered = v == "1"; break;
+                        case "shareddecoder": s.SharedDecoder = v == "1"; break;
                         case "showclock": s.ShowClock = v == "1"; break;
                         case "clockstyle": s.ClockStyle = v.ToLowerInvariant(); break;
                         case "clockcorner": s.ClockCorner = v.ToLowerInvariant(); break;
@@ -212,6 +221,8 @@ namespace LiteWall
                 sb.AppendLine("PauseFullscreen=" + (PauseFullscreen ? "1" : "0"));
                 sb.AppendLine("PauseMaximized=" + (PauseMaximized ? "1" : "0"));
                 sb.AppendLine("PauseBattery=" + (PauseBattery ? "1" : "0"));
+                sb.AppendLine("# SharedDecoder: 1 = decode each video once for all screens (lighter), 0 = once per screen");
+                sb.AppendLine("SharedDecoder=" + (SharedDecoder ? "1" : "0"));
                 sb.AppendLine("# DesktopMode: auto | classic | modern (try changing this if the video doesn't show)");
                 sb.AppendLine("DesktopMode=" + DesktopMode);
                 sb.AppendLine("# ModernLayered: only set to 1 if, in modern mode, nothing appears at all.");
@@ -795,6 +806,589 @@ namespace LiteWall
     }
 
     // ------------------------------------------------------------------ one video window on one monitor
+    // ------------------------------------------------------------------ one decoder shared by every screen
+    //
+    // Windows' Media Engine decodes the video once, straight into graphics-card memory. A small render thread
+    // then copies (and scales) each new frame into one swap chain per screen, so three screens showing the
+    // same video cost one decoder instead of three. Sound plays once too.
+    //
+    // Threads: the UI thread creates everything and calls Play/Pause/volume under `gate`. The render thread
+    // owns the per-frame work and releases everything when it stops. Media Foundation calls OnEvent on its
+    // own worker threads; that never takes `gate` (Shutdown waits for it while we hold the lock).
+    class SharedVideo
+    {
+        class Target
+        {
+            public object Owner;
+            public IntPtr Swap, Tex, Rtv;
+            public int W, H;
+            public volatile bool Paused;
+            public bool Drawn;
+        }
+
+        readonly object gate = new object();
+        readonly List<Target> targets = new List<Target>();
+        readonly string url, anchor;
+        readonly Action<Size> reportSize;
+        volatile string scale;
+        IntPtr device, context, factory, manager, engine, notifyPtr;
+        D3.EngineNotify notify;
+        bool mfStarted;
+        Thread thread;
+        readonly AutoResetEvent wake = new AutoResetEvent(false);
+        volatile bool stop, enginePaused = true, started;
+        volatile int videoW, videoH, aspX, aspY, screenCount;
+        public volatile bool Faulted;
+        public volatile int Frames, Loops;
+        DateTime openedAt;
+        long fileBytes;
+        bool loggedLoop;
+        double lastTime;
+
+        // Hot calls, looked up once.
+        D3.Tick tick;
+        D3.Transfer transfer;
+        D3.UintUint present;
+        D3.DblRet currentTime;
+        D3.ClearRtv clearRtv;
+
+        public SharedVideo(string url, PlaybackOptions o)
+        {
+            this.url = url;
+            scale = o.Scale ?? "fill";
+            anchor = o.Anchor ?? "center";
+            reportSize = o.ReportSize;
+            try
+            {
+                D3.Check(D3.MFStartup(0x20070, 0), "MFStartup");
+                mfStarted = true;
+                CreateDevice();
+
+                uint token;
+                D3.Check(D3.MFCreateDXGIDeviceManager(out token, out manager), "MFCreateDXGIDeviceManager");
+                D3.Check(D3.Fn<D3.PtrUint>(manager, 7)(manager, device, token), "ResetDevice");
+
+                notify = new D3.EngineNotify(OnEvent);
+                notifyPtr = Marshal.GetComInterfaceForObject(notify, typeof(D3.IMFMediaEngineNotify));
+
+                IntPtr attrs;
+                D3.Check(D3.MFCreateAttributes(out attrs, 3), "MFCreateAttributes");
+                try
+                {
+                    var key = D3.MF_MEDIA_ENGINE_CALLBACK;
+                    D3.Check(D3.Fn<D3.SetUnknown>(attrs, 27)(attrs, ref key, notifyPtr), "set callback");
+                    key = D3.MF_MEDIA_ENGINE_DXGI_MANAGER;
+                    D3.Check(D3.Fn<D3.SetUnknown>(attrs, 27)(attrs, ref key, manager), "set DXGI manager");
+                    key = D3.MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT;
+                    D3.Check(D3.Fn<D3.SetUInt32>(attrs, 21)(attrs, ref key, D3.BGRA), "set output format");
+
+                    var clsid = D3.CLSID_MFMediaEngineClassFactory;
+                    var iid = D3.IID_IMFMediaEngineClassFactory;
+                    IntPtr cf;
+                    D3.Check(D3.CoCreateInstance(ref clsid, IntPtr.Zero, 1, ref iid, out cf), "Media Engine factory");
+                    try { D3.Check(D3.Fn<D3.CreateEngine>(cf, 3)(cf, 0, attrs, out engine), "create Media Engine"); }
+                    finally { Marshal.Release(cf); }
+                }
+                finally { Marshal.Release(attrs); }
+
+                tick = D3.Fn<D3.Tick>(engine, 44);
+                transfer = D3.Fn<D3.Transfer>(engine, 43);
+                currentTime = D3.Fn<D3.DblRet>(engine, 16);
+                clearRtv = D3.Fn<D3.ClearRtv>(context, 50);
+
+                D3.Fn<D3.IntArg>(engine, 31)(engine, 1);                      // SetLoop
+                D3.Fn<D3.IntArg>(engine, 35)(engine, o.Mute ? 1 : 0);         // SetMuted
+                D3.Fn<D3.DblArg>(engine, 37)(engine, Math.Max(0, Math.Min(100, o.Volume)) / 100.0);
+                double r = o.Rate <= 0 ? 1 : o.Rate;
+                D3.Fn<D3.DblArg>(engine, 22)(engine, r);                      // SetDefaultPlaybackRate
+                D3.Fn<D3.DblArg>(engine, 24)(engine, r);                      // SetPlaybackRate
+            }
+            catch { Release(); throw; }
+        }
+
+        void CreateDevice()
+        {
+            int level;
+            // The graphics card with video decoding first; then without; then Windows' software renderer.
+            int hr = D3.D3D11CreateDevice(IntPtr.Zero, 1, IntPtr.Zero, 0x20 | 0x800, null, 0, 7, out device, out level, out context);
+            if (hr < 0) hr = D3.D3D11CreateDevice(IntPtr.Zero, 1, IntPtr.Zero, 0x20, null, 0, 7, out device, out level, out context);
+            if (hr < 0) hr = D3.D3D11CreateDevice(IntPtr.Zero, 5, IntPtr.Zero, 0x20, null, 0, 7, out device, out level, out context);
+            D3.Check(hr, "D3D11CreateDevice");
+
+            // Media Foundation and our render thread share the device, so turn its lock on.
+            var iid = D3.IID_ID3D10Multithread;
+            IntPtr mt;
+            if (Marshal.QueryInterface(device, ref iid, out mt) == 0) { D3.Fn<D3.IntArg>(mt, 5)(mt, 1); Marshal.Release(mt); }
+
+            iid = D3.IID_IDXGIDevice;
+            IntPtr dxgiDevice, adapter;
+            D3.Check(Marshal.QueryInterface(device, ref iid, out dxgiDevice), "IDXGIDevice");
+            try { D3.Check(D3.Fn<D3.PtrOut>(dxgiDevice, 7)(dxgiDevice, out adapter), "GetAdapter"); }
+            finally { Marshal.Release(dxgiDevice); }
+            try
+            {
+                iid = D3.IID_IDXGIFactory;
+                D3.Check(D3.Fn<D3.GuidOut>(adapter, 6)(adapter, ref iid, out factory), "IDXGIFactory");
+            }
+            finally { Marshal.Release(adapter); }
+        }
+
+        public int ScreenCount { get { return screenCount; } }
+
+        // One screen's window. Call on the UI thread, before Begin.
+        public void AddTarget(object owner, IntPtr hwnd)
+        {
+            D3.RECT rc;
+            D3.GetClientRect(hwnd, out rc);
+            int w = Math.Max(1, rc.Right - rc.Left), h = Math.Max(1, rc.Bottom - rc.Top);
+            var desc = new D3.SwapChainDesc
+            {
+                Width = (uint)w, Height = (uint)h, Format = D3.BGRA, SampleCount = 1,
+                BufferUsage = 0x20, BufferCount = 1, OutputWindow = hwnd, Windowed = 1, SwapEffect = 0
+            };
+            IntPtr swap, tex;
+            D3.Check(D3.Fn<D3.CreateSwapChain>(factory, 10)(factory, device, ref desc, out swap), "CreateSwapChain");
+            D3.Fn<D3.HwndUint>(factory, 8)(factory, hwnd, 3);   // DXGI leaves the window alone (no Alt+Enter)
+            var iid = D3.IID_ID3D11Texture2D;
+            int hr = D3.Fn<D3.GetBuffer>(swap, 9)(swap, 0, ref iid, out tex);
+            if (hr < 0) { Marshal.Release(swap); D3.Check(hr, "GetBuffer"); }
+            if (present == null) present = D3.Fn<D3.UintUint>(swap, 8);
+            lock (gate)
+            {
+                targets.Add(new Target { Owner = owner, Swap = swap, Tex = tex, W = w, H = h });
+                screenCount = targets.Count;
+            }
+        }
+
+        public void Begin()
+        {
+            if (started) return;
+            started = true;
+            try { fileBytes = new FileInfo(url).Length; } catch { }
+            openedAt = DateTime.Now;
+            IntPtr b = Marshal.StringToBSTR(url);
+            try { D3.Check(D3.Fn<D3.PtrArg>(engine, 6)(engine, b), "SetSource"); }
+            finally { Marshal.FreeBSTR(b); }
+            thread = new Thread(Loop) { IsBackground = true, Name = "LiteWall video", Priority = ThreadPriority.AboveNormal };
+            thread.Start();
+            ApplyPause();
+        }
+
+        // ---------- called on the UI thread
+        public void SetPaused(object owner, bool p)
+        {
+            lock (gate) { foreach (var t in targets) if (t.Owner == owner) t.Paused = p; }
+            ApplyPause();
+        }
+
+        void ApplyPause()
+        {
+            lock (gate)
+            {
+                if (stop || engine == IntPtr.Zero || !started) return;
+                bool all = targets.Count == 0 || targets.All(t => t.Paused);
+                if (all && !enginePaused) { enginePaused = true; D3.Fn<D3.NoArg>(engine, 33)(engine); }
+                else if (!all && enginePaused) { enginePaused = false; D3.Fn<D3.NoArg>(engine, 32)(engine); wake.Set(); }
+            }
+        }
+
+        public void SetScale(string s) { scale = s ?? "fill"; lock (gate) foreach (var t in targets) t.Drawn = false; }
+
+        public void SetSound(bool on, int volume)
+        {
+            lock (gate)
+            {
+                if (stop || engine == IntPtr.Zero) return;
+                D3.Fn<D3.IntArg>(engine, 35)(engine, on ? 0 : 1);
+                D3.Fn<D3.DblArg>(engine, 37)(engine, Math.Max(0, Math.Min(100, volume)) / 100.0);
+            }
+        }
+
+        public void SetVolume(int volume)
+        {
+            lock (gate)
+            {
+                if (stop || engine == IntPtr.Zero) return;
+                D3.Fn<D3.DblArg>(engine, 37)(engine, Math.Max(0, Math.Min(100, volume)) / 100.0);
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (gate) stop = true;   // from here on the UI thread never touches the engine
+            wake.Set();
+            if (thread == null) Release();
+            else if (!thread.Join(3000)) LiteLog.Write("The video thread was slow to stop.");
+        }
+
+        // ---------- Media Foundation worker thread
+        void OnEvent(uint ev, IntPtr p1, uint p2)
+        {
+            if (stop) return;
+            if (ev == 10)   // LOADEDMETADATA
+            {
+                uint w = 0, h = 0, ax = 0, ay = 0;
+                D3.Fn<D3.TwoUints>(engine, 40)(engine, out w, out h);
+                if (D3.Fn<D3.TwoUints>(engine, 41)(engine, out ax, out ay) == 0 && ax > 0 && ay > 0) { aspX = (int)ax; aspY = (int)ay; }
+                videoW = (int)w; videoH = (int)h;
+                openedAt = DateTime.Now;
+                int n = screenCount;
+                LiteLog.Write("Video opened: " + Path.GetFileName(url) + " (" + w + "x" + h + ", " + (fileBytes / 1048576) + " MB), decoded once for "
+                    + n + (n == 1 ? " screen" : " screens"));
+                if (reportSize != null && w > 0 && h > 0) { try { reportSize(new Size((int)w, (int)h)); } catch { } }
+            }
+            else if (ev == 5) Fault("Media Engine error " + (long)p1 + ", 0x" + p2.ToString("X8"));
+            else if (ev == 1012) Fault("the graphics device was lost");
+            else if (ev == 1014) Fault("a video rendering error, 0x" + p2.ToString("X8"));
+        }
+
+        void Fault(string why)
+        {
+            if (Faulted) return;
+            Faulted = true;
+            LiteLog.Write("Shared video stopped: " + why);
+        }
+
+        // ---------- render thread
+        void Loop()
+        {
+            // Look for a new frame about every millisecond while a video plays (each look is very cheap).
+            // Tested on Windows: waiting for each screen refresh, or napping between frames, drops frames.
+            D3.timeBeginPeriod(1);
+            var src = new D3.NRect();
+            var dst = new D3.RECT();
+            var border = new D3.MFARGB { A = 255 };
+            try
+            {
+                while (!stop && !Faulted)
+                {
+                    if (enginePaused) { wake.WaitOne(500); continue; }
+                    Loops++;
+                    long pts;
+                    if (tick(engine, out pts) != 0) { Thread.Sleep(1); continue; }   // no new frame yet
+
+                    Target[] list;
+                    lock (gate) list = targets.ToArray();
+                    foreach (var t in list)
+                    {
+                        if (t.Paused && t.Drawn) continue;
+                        bool bars = Rects(t, ref src, ref dst);
+                        if (bars) Clear(t);
+                        int hr = transfer(engine, t.Tex, ref src, ref dst, ref border);
+                        if (hr < 0) { Fault("TransferVideoFrame 0x" + hr.ToString("X8")); break; }
+                        hr = present(t.Swap, 0, 0);
+                        if (hr == unchecked((int)0x887A0005) || hr == unchecked((int)0x887A0007)) { Fault("the graphics device was reset"); break; }
+                        t.Drawn = true;
+                    }
+                    Frames++;
+                    Thread.Sleep(1);
+
+                    double now = currentTime(engine);
+                    if (!loggedLoop && now + 0.5 < lastTime)
+                    {
+                        loggedLoop = true;
+                        double secs = (DateTime.Now - openedAt).TotalSeconds;
+                        string bitrate = secs > 1 && fileBytes > 0 ? ", about " + Math.Round(fileBytes * 8 / secs / 1e6) + " Mbit/s" : "";
+                        LiteLog.Write("Video reached its end after about " + Math.Round(secs) + " s" + bitrate + "; looping.");
+                    }
+                    lastTime = now;
+                }
+            }
+            catch (Exception ex) { Fault(ex.Message); LiteLog.Crash("video thread", ex); }
+            finally { D3.timeEndPeriod(1); Release(); }
+        }
+
+        // Source and destination rectangles for one screen. Returns true when there are black bars to paint.
+        bool Rects(Target t, ref D3.NRect s, ref D3.RECT d)
+        {
+            s.left = 0; s.top = 0; s.right = 1; s.bottom = 1;
+            d.Left = 0; d.Top = 0; d.Right = t.W; d.Bottom = t.H;
+            int vw = videoW, vh = videoH;
+            if (vw <= 0 || vh <= 0) return false;
+            double vAR = aspX > 0 && aspY > 0 ? (double)aspX / aspY : (double)vw / vh;
+            double sAR = (double)t.W / t.H;
+            string sc = scale;
+            if (sc == "stretch") return false;
+            if (sc == "fit")
+            {
+                if (vAR > sAR) { int h = (int)Math.Round(t.W / vAR); d.Top = (t.H - h) / 2; d.Bottom = d.Top + h; }
+                else if (vAR < sAR) { int w = (int)Math.Round(t.H * vAR); d.Left = (t.W - w) / 2; d.Right = d.Left + w; }
+                return d.Top > 0 || d.Left > 0;
+            }
+            // fill: crop to the screen's shape, keeping the chosen side in view
+            if (vAR > sAR)
+            {
+                float f = (float)(sAR / vAR);
+                s.left = anchor == "left" ? 0 : anchor == "right" ? 1 - f : (1 - f) / 2;
+                s.right = s.left + f;
+            }
+            else if (vAR < sAR)
+            {
+                float f = (float)(vAR / sAR);
+                s.top = anchor == "top" ? 0 : anchor == "bottom" ? 1 - f : (1 - f) / 2;
+                s.bottom = s.top + f;
+            }
+            return false;
+        }
+
+        void Clear(Target t)
+        {
+            if (t.Rtv == IntPtr.Zero)
+            {
+                IntPtr rtv;
+                if (D3.Fn<D3.CreateRtv>(device, 9)(device, t.Tex, IntPtr.Zero, out rtv) < 0) return;
+                t.Rtv = rtv;
+            }
+            clearRtv(context, t.Rtv, new float[] { 0, 0, 0, 1 });
+        }
+
+        void Release()
+        {
+            lock (gate)
+            {
+                stop = true;
+                if (engine != IntPtr.Zero)
+                {
+                    try { D3.Fn<D3.NoArg>(engine, 42)(engine); } catch { }   // Shutdown
+                    Marshal.Release(engine);
+                    engine = IntPtr.Zero;
+                }
+                foreach (var t in targets)
+                {
+                    if (t.Rtv != IntPtr.Zero) Marshal.Release(t.Rtv);
+                    if (t.Tex != IntPtr.Zero) Marshal.Release(t.Tex);
+                    if (t.Swap != IntPtr.Zero) Marshal.Release(t.Swap);
+                }
+                targets.Clear();
+                if (notifyPtr != IntPtr.Zero) { Marshal.Release(notifyPtr); notifyPtr = IntPtr.Zero; }
+                if (manager != IntPtr.Zero) { Marshal.Release(manager); manager = IntPtr.Zero; }
+                if (factory != IntPtr.Zero) { Marshal.Release(factory); factory = IntPtr.Zero; }
+                if (context != IntPtr.Zero) { Marshal.Release(context); context = IntPtr.Zero; }
+                if (device != IntPtr.Zero) { Marshal.Release(device); device = IntPtr.Zero; }
+                if (mfStarted) { mfStarted = false; D3.MFShutdown(); }
+            }
+        }
+
+        // ---------- self-test (LiteWall.exe --engine-test video.mp4 result.txt): checks the shared decoder on this PC
+        public static void SelfTest(string video, string resultPath)
+        {
+            var log = new StringBuilder();
+            Action<string> say = delegate(string s) { log.AppendLine(s); };
+            SharedVideo sv = null;
+            var forms = new List<Form>();
+            try
+            {
+                sv = new SharedVideo(video, new PlaybackOptions { Scale = "fill", Mute = true });
+                say("engine: created");
+                for (int i = 0; i < 2; i++)
+                {
+                    var f = new Form { FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual,
+                        Location = new Point(20 + i * 340, 20), ClientSize = new Size(320, 180), TopMost = true, BackColor = Color.Green };
+                    f.Show();
+                    if (i == 1)
+                    {
+                        // Like the 24H2 "ModernLayered" host.
+                        long ex = Native.GetWindowLong(f.Handle, Native.GWL_EXSTYLE).ToInt64();
+                        Native.SetWindowLong(f.Handle, Native.GWL_EXSTYLE, new IntPtr(ex | Native.WS_EX_LAYERED));
+                        Native.SetLayeredWindowAttributes(f.Handle, 0, 255, Native.LWA_ALPHA);
+                    }
+                    forms.Add(f);
+                    sv.AddTarget(f, f.Handle);
+                }
+                say("swap chains: 2 created (one layered)");
+                sv.Begin();
+                var until = DateTime.Now.AddSeconds(2);
+                while (DateTime.Now < until && !sv.Faulted) { Application.DoEvents(); Thread.Sleep(15); }
+                int f0 = sv.Frames, l0 = sv.Loops;
+                until = DateTime.Now.AddSeconds(4);
+                while (DateTime.Now < until && !sv.Faulted) { Application.DoEvents(); Thread.Sleep(15); }
+                say("steady rate: " + (sv.Frames - f0) / 4.0 + " frames/s, " + (sv.Loops - l0) / 4.0 + " checks/s");
+                say("memory: " + (Process.GetCurrentProcess().PrivateMemorySize64 / 1048576) + " MB private");
+                string w0 = ScreenPixel(forms[0]), w1 = ScreenPixel(forms[1]);
+                foreach (var f in forms) sv.SetPaused(f, true);
+                Thread.Sleep(300);
+                say("faulted: " + sv.Faulted + "; frames: " + sv.Frames + "; video " + sv.videoW + "x" + sv.videoH + " aspect " + sv.aspX + ":" + sv.aspY);
+                foreach (var mode in new[] { "stretch", "fit", "fill" }) say("pixels " + mode + ": " + sv.Probe(mode));
+                say("window pixels while playing: normal " + w0 + ", layered " + w1);
+            }
+            catch (Exception ex) { say("FAILED: " + ex.Message); }
+            finally
+            {
+                if (sv != null) sv.Dispose();
+                foreach (var f in forms) f.Close();
+                File.WriteAllText(resultPath, log.ToString());
+            }
+        }
+
+        static string ScreenPixel(Form f)
+        {
+            try
+            {
+                using (var bmp = new Bitmap(1, 1))
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    var p = f.PointToScreen(new Point(f.ClientSize.Width / 2, f.ClientSize.Height / 2));
+                    g.CopyFromScreen(p, Point.Empty, new Size(1, 1));
+                    var c = bmp.GetPixel(0, 0);
+                    return c.R + "," + c.G + "," + c.B;
+                }
+            }
+            catch (Exception ex) { return "n/a (" + ex.Message + ")"; }
+        }
+
+        // Draws the current frame into a 320x100 test texture painted green, and reads back the left edge and the centre.
+        string Probe(string mode)
+        {
+            const int W = 320, H = 100;
+            IntPtr tex = IntPtr.Zero, stage = IntPtr.Zero, rtv = IntPtr.Zero;
+            try
+            {
+                var td = new D3.Texture2DDesc { Width = W, Height = H, MipLevels = 1, ArraySize = 1, Format = D3.BGRA, SampleCount = 1, Usage = 0, BindFlags = 0x20 };
+                D3.Check(D3.Fn<D3.CreateTexture>(device, 5)(device, ref td, IntPtr.Zero, out tex), "CreateTexture2D");
+                td.Usage = 3; td.BindFlags = 0; td.CPUAccessFlags = 0x20000;
+                D3.Check(D3.Fn<D3.CreateTexture>(device, 5)(device, ref td, IntPtr.Zero, out stage), "CreateTexture2D staging");
+                D3.Check(D3.Fn<D3.CreateRtv>(device, 9)(device, tex, IntPtr.Zero, out rtv), "CreateRenderTargetView");
+                clearRtv(context, rtv, new float[] { 0, 1, 0, 1 });
+                var t = new Target { W = W, H = H };
+                string old = scale; scale = mode;
+                var s = new D3.NRect(); var d = new D3.RECT(); var border = new D3.MFARGB { A = 255 };
+                Rects(t, ref s, ref d);
+                scale = old;
+                int hr = transfer(engine, tex, ref s, ref d, ref border);
+                if (hr < 0) return "transfer failed 0x" + hr.ToString("X8");
+                D3.Fn<D3.TwoPtrs>(context, 47)(context, stage, tex);   // CopyResource
+                D3.Mapped m;
+                D3.Check(D3.Fn<D3.Map>(context, 14)(context, stage, 0, 1, 0, out m), "Map");
+                try
+                {
+                    Func<int, int, string> px = delegate(int x, int y)
+                    {
+                        int v = Marshal.ReadInt32(m.Data, y * (int)m.RowPitch + x * 4);
+                        return ((v >> 16) & 255) + "," + ((v >> 8) & 255) + "," + (v & 255);
+                    };
+                    return "edge " + px(4, 50) + " centre " + px(160, 50);
+                }
+                finally { D3.Fn<D3.PtrUint>(context, 15)(context, stage, 0); }   // Unmap
+            }
+            catch (Exception ex) { return "failed: " + ex.Message; }
+            finally
+            {
+                if (rtv != IntPtr.Zero) Marshal.Release(rtv);
+                if (stage != IntPtr.Zero) Marshal.Release(stage);
+                if (tex != IntPtr.Zero) Marshal.Release(tex);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Direct3D 11, DXGI and Media Engine plumbing (raw COM calls)
+    static class D3
+    {
+        public const int BGRA = 87;   // DXGI_FORMAT_B8G8R8A8_UNORM
+
+        public static readonly Guid CLSID_MFMediaEngineClassFactory = new Guid("B44392DA-499B-446b-A4CB-005FEAD0E6D5");
+        public static readonly Guid IID_IMFMediaEngineClassFactory = new Guid("4D645ACE-26AA-4688-9BE1-DF3516990B93");
+        public static readonly Guid MF_MEDIA_ENGINE_CALLBACK = new Guid("c60381b8-83a4-41f8-a3d0-de05076849a9");
+        public static readonly Guid MF_MEDIA_ENGINE_DXGI_MANAGER = new Guid("065702da-1094-486d-8617-ee7cc4ee4648");
+        public static readonly Guid MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT = new Guid("5066893c-8cf9-42bc-8b8a-472212e52726");
+        public static readonly Guid IID_ID3D10Multithread = new Guid("9B7E4E00-342C-4106-A19F-4F2704F689F0");
+        public static readonly Guid IID_IDXGIDevice = new Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
+        public static readonly Guid IID_IDXGIFactory = new Guid("7b7166ec-21c7-44ae-b21a-c9ae321ae369");
+        public static readonly Guid IID_ID3D11Texture2D = new Guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
+
+        public static void Check(int hr, string what)
+        {
+            if (hr < 0) throw new Exception(what + " failed (0x" + hr.ToString("X8") + ")");
+        }
+
+        // The function in slot `slot` of a COM object's table.
+        public static T Fn<T>(IntPtr obj, int slot) where T : class
+        {
+            IntPtr fn = Marshal.ReadIntPtr(Marshal.ReadIntPtr(obj), slot * IntPtr.Size);
+            return (T)(object)Marshal.GetDelegateForFunctionPointer(fn, typeof(T));
+        }
+
+        public delegate int NoArg(IntPtr self);
+        public delegate int IntArg(IntPtr self, int v);
+        public delegate int DblArg(IntPtr self, double v);
+        public delegate double DblRet(IntPtr self);
+        public delegate int PtrArg(IntPtr self, IntPtr p);
+        public delegate int PtrUint(IntPtr self, IntPtr p, uint v);
+        public delegate int PtrOut(IntPtr self, out IntPtr o);
+        public delegate int GuidOut(IntPtr self, ref Guid iid, out IntPtr o);
+        public delegate int HwndUint(IntPtr self, IntPtr hwnd, uint flags);
+        public delegate int UintUint(IntPtr self, uint a, uint b);
+        public delegate int TwoUints(IntPtr self, out uint a, out uint b);
+        public delegate int GetBuffer(IntPtr self, uint index, ref Guid iid, out IntPtr o);
+        public delegate int CreateSwapChain(IntPtr self, IntPtr device, ref SwapChainDesc desc, out IntPtr swap);
+        public delegate int SetUnknown(IntPtr self, ref Guid key, IntPtr value);
+        public delegate int SetUInt32(IntPtr self, ref Guid key, int value);
+        public delegate int CreateEngine(IntPtr self, uint flags, IntPtr attrs, out IntPtr engine);
+        public delegate int Tick(IntPtr self, out long pts);
+        public delegate int Transfer(IntPtr self, IntPtr dst, ref NRect src, ref RECT dstRect, ref MFARGB border);
+        public delegate int CreateRtv(IntPtr self, IntPtr resource, IntPtr desc, out IntPtr rtv);
+        public delegate void ClearRtv(IntPtr self, IntPtr rtv, float[] rgba);
+        public delegate int CreateTexture(IntPtr self, ref Texture2DDesc desc, IntPtr init, out IntPtr tex);
+        public delegate void TwoPtrs(IntPtr self, IntPtr a, IntPtr b);
+        public delegate int Map(IntPtr self, IntPtr resource, uint sub, int type, uint flags, out Mapped m);
+
+        [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)] public struct NRect { public float left, top, right, bottom; }
+        [StructLayout(LayoutKind.Sequential)] public struct MFARGB { public byte B, G, R, A; }
+        [StructLayout(LayoutKind.Sequential)] public struct Mapped { public IntPtr Data; public uint RowPitch, DepthPitch; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SwapChainDesc
+        {
+            public uint Width, Height, RefreshNum, RefreshDen;
+            public int Format, ScanlineOrdering, Scaling;
+            public uint SampleCount, SampleQuality, BufferUsage, BufferCount;
+            public IntPtr OutputWindow;
+            public int Windowed, SwapEffect;
+            public uint Flags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct Texture2DDesc
+        {
+            public uint Width, Height, MipLevels, ArraySize;
+            public int Format;
+            public uint SampleCount, SampleQuality;
+            public int Usage;
+            public uint BindFlags, CPUAccessFlags, MiscFlags;
+        }
+
+        [ComImport, Guid("fee7c112-e776-42b5-9bbf-0048524e2bd5"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        public interface IMFMediaEngineNotify
+        {
+            [PreserveSig] int EventNotify(uint ev, IntPtr param1, uint param2);
+        }
+
+        [ClassInterface(ClassInterfaceType.None)]
+        public class EngineNotify : IMFMediaEngineNotify
+        {
+            readonly Action<uint, IntPtr, uint> onEvent;
+            public EngineNotify(Action<uint, IntPtr, uint> onEvent) { this.onEvent = onEvent; }
+            public int EventNotify(uint ev, IntPtr param1, uint param2)
+            {
+                try { onEvent(ev, param1, param2); } catch { }
+                return 0;
+            }
+        }
+
+        [DllImport("d3d11.dll")]
+        public static extern int D3D11CreateDevice(IntPtr adapter, int driverType, IntPtr software, uint flags,
+            int[] levels, uint levelCount, uint sdkVersion, out IntPtr device, out int level, out IntPtr context);
+        [DllImport("mfplat.dll")] public static extern int MFStartup(int version, int flags);
+        [DllImport("mfplat.dll")] public static extern int MFShutdown();
+        [DllImport("mfplat.dll")] public static extern int MFCreateDXGIDeviceManager(out uint token, out IntPtr manager);
+        [DllImport("mfplat.dll")] public static extern int MFCreateAttributes(out IntPtr attrs, uint size);
+        [DllImport("ole32.dll")] public static extern int CoCreateInstance(ref Guid clsid, IntPtr outer, uint ctx, ref Guid iid, out IntPtr obj);
+        [DllImport("dwmapi.dll")] public static extern int DwmFlush();
+        [DllImport("winmm.dll")] public static extern int timeBeginPeriod(uint ms);
+        [DllImport("winmm.dll")] public static extern int timeEndPeriod(uint ms);
+        [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hwnd, out RECT r);
+    }
+
     class HostForm : Form
     {
         public HostForm()
@@ -828,13 +1422,14 @@ namespace LiteWall
         public readonly DateTime StartedAt = DateTime.Now;
         HostForm host;
         MfPlayer mf;
+        SharedVideo shared;   // when set, one decoder feeds this screen and the others showing the same video
 
         public Player(string device, Rectangle bounds, string video)
         {
             Device = device; Bounds = bounds; VideoPath = video;
         }
 
-        public bool Start(Settings s, DesktopInfo d, PlaybackOptions o)
+        public bool Start(Settings s, DesktopInfo d, PlaybackOptions o, SharedVideo sv)
         {
             host = new HostForm();
             host.Show();
@@ -861,6 +1456,11 @@ namespace LiteWall
             Native.SetWindowPos(h, after, x, y, Bounds.Width, Bounds.Height,
                 Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW | Native.SWP_FRAMECHANGED);
 
+            if (sv != null)
+            {
+                try { sv.AddTarget(this, h); shared = sv; return true; }
+                catch (Exception ex) { LiteLog.Write("Shared video couldn't use this screen (" + ex.Message + "); playing it separately."); }
+            }
             try
             {
                 mf = new MfPlayer(host, o.File ?? VideoPath, o);
@@ -874,17 +1474,19 @@ namespace LiteWall
             }
         }
 
-        public bool Alive { get { return mf != null && !mf.Faulted; } }
+        public bool Alive { get { return shared != null ? !shared.Faulted : mf != null && !mf.Faulted; } }
+        public bool IsShared { get { return shared != null; } }
 
-        public void SetScale(string scale) { if (mf != null) mf.SetScale(scale); }
-        public void SetPaused(bool p) { if (mf != null) mf.SetPaused(p); }
-        public void SetVolume(int v) { if (mf != null) mf.SetVolume(v); }
-        public void SetSound(bool on, int vol) { if (mf != null) { mf.SetMute(!on); mf.SetVolume(vol); } }
+        public void SetScale(string scale) { if (shared != null) shared.SetScale(scale); else if (mf != null) mf.SetScale(scale); }
+        public void SetPaused(bool p) { if (shared != null) shared.SetPaused(this, p); else if (mf != null) mf.SetPaused(p); }
+        public void SetVolume(int v) { if (shared != null) shared.SetVolume(v); else if (mf != null) mf.SetVolume(v); }
+        public void SetSound(bool on, int vol) { if (shared != null) shared.SetSound(on, vol); else if (mf != null) { mf.SetMute(!on); mf.SetVolume(vol); } }
 
         public void Stop()
         {
             try { if (mf != null) mf.Dispose(); } catch { }
             mf = null;
+            shared = null;   // the tray app disposes shared decoders before stopping players
             try { if (host != null) { host.Close(); host.Dispose(); } } catch { }
             host = null;
         }
@@ -2998,18 +3600,61 @@ namespace LiteWall
             }
             attachRetries = 0;
 
+            var decoders = new Dictionary<string, SharedVideo>(StringComparer.OrdinalIgnoreCase);
             foreach (var w in wanted)
             {
+                var o = PlaybackFor(w.Item2);
+                SharedVideo sv = null;
+                if (WantsShared(o))
+                {
+                    string file = o.File ?? w.Item2;
+                    if (!decoders.TryGetValue(file, out sv))
+                    {
+                        try { sv = new SharedVideo(file, o); decoders[file] = sv; }
+                        catch (Exception ex)
+                        {
+                            sv = null;
+                            sharedFailed = true;
+                            LiteLog.Write("Shared decoder unavailable (" + ex.Message + "); playing the video separately on each screen.");
+                        }
+                    }
+                }
                 var p = new Player(w.Item1.DeviceName, w.Item1.Bounds, w.Item2);
-                if (p.Start(S, desk, PlaybackFor(w.Item2))) players.Add(p);
+                if (p.Start(S, desk, o, sv)) players.Add(p);
+            }
+            foreach (var sv in decoders.Values)
+            {
+                if (sv.ScreenCount == 0) { sv.Dispose(); continue; }
+                try { sv.Begin(); sharedVideos.Add(sv); }
+                catch (Exception ex)
+                {
+                    sv.Dispose();
+                    sharedFailed = true;
+                    LiteLog.Write("Shared decoder couldn't start (" + ex.Message + "); playing the video separately on each screen.");
+                    ScheduleRebuild(500);
+                }
             }
             RefreshStills();
             UpdateTrayText();
             Watch();
         }
 
+        // Decoders shared between screens. sharedFailed switches back to one player per screen for this session.
+        readonly List<SharedVideo> sharedVideos = new List<SharedVideo>();
+        bool sharedFailed;
+
         void StopAll()
         {
+            foreach (var sv in sharedVideos)
+            {
+                if (sv.Faulted && !sharedFailed)
+                {
+                    sharedFailed = true;
+                    LiteLog.Write("Playing the video separately on each screen for the rest of this session.");
+                }
+                sv.Dispose();
+            }
+            sharedVideos.Clear();
             foreach (var p in players) p.Stop();
             players.Clear();
         }
@@ -3284,9 +3929,14 @@ namespace LiteWall
 
         public void ApplyScale()
         {
-            foreach (var p in players) p.SetScale(PlaybackFor(p.VideoPath).Scale);
             S.Save();
+            // Switching to or from Stretch changes which player a screen needs.
+            if (players.Any(p => p.IsShared != WantsShared(PlaybackFor(p.VideoPath)))) { Rebuild(); return; }
+            foreach (var p in players) p.SetScale(PlaybackFor(p.VideoPath).Scale);
         }
+
+        // The shared decoder always keeps the picture's shape, so Stretch uses one player per screen.
+        bool WantsShared(PlaybackOptions o) { return S.SharedDecoder && !sharedFailed && o.Scale != "stretch"; }
 
         public void ApplyPauseRules() { S.Save(); Watch(); }
 
@@ -4234,6 +4884,7 @@ namespace LiteWall
                 app.S.Save();
                 if (v) app.RefreshStills(); else app.Stills.RestoreAll();
             });
+            Check("Decode each video once for all screens (lighter)", app.S.SharedDecoder, v => { app.S.SharedDecoder = v; app.S.Save(); app.Rebuild(); });
             Check("Check for updates automatically", app.S.AutoUpdate, v => { app.S.AutoUpdate = v; app.S.Save(); });
             Info("LiteWall " + Updater.VersionText + (app.Updates != null && app.Updates.Configured ? "  \u00B7  updates from " + app.Updates.Repo : ""));
             ButtonRow(new DarkButton("Check for updates"), delegate { app.Updates.Check(true); }, null, null);

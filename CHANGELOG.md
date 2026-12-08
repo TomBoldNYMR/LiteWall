@@ -2,6 +2,11 @@
 
 Each release's notes on GitHub come from its section here.
 
+## 1.8.0
+- Much lighter on more than one screen: LiteWall now decodes each video once and shows it on every screen that uses it, instead of decoding it once per screen. Sound plays once too.
+- If your graphics driver can't do this, LiteWall goes back to one player per screen by itself. You can also turn it off under Options > General > "Decode each video once for all screens".
+- "Stretch" still uses one player per screen.
+
 ## 1.7.0
 - Much lighter on big videos. When a video is bigger than your screens (for example 4K on 1080p monitors), LiteWall offers once to make a lighter copy sized to your screens. It looks the same but uses far less memory, disk and CPU. Your original file is never changed.
 - Right-click a video in the library to "Optimise for my screens" or go back to "Use the original file".
