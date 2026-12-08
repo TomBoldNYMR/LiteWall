@@ -35,9 +35,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("LiteWall")]
 [assembly: System.Reflection.AssemblyProduct("LiteWall")]
-[assembly: System.Reflection.AssemblyVersion("1.8.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.8.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.8.0")]
+[assembly: System.Reflection.AssemblyVersion("1.8.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.8.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.8.1")]
 
 namespace LiteWall
 {
@@ -4074,7 +4074,8 @@ namespace LiteWall
                 }
                 bool anyPaused = players.Any(p => p.PausedState == true);
                 LiteLog.Write("Resources: " + (me.PrivateMemorySize64 / 1048576) + " MB private, " + (me.WorkingSet64 / 1048576) + " MB in RAM" + disk
-                    + ", " + players.Count + " video(s)" + (manualPause || anyPaused ? " (paused)" : "") + ", running " + Math.Round((DateTime.Now - me.StartTime).TotalMinutes) + " min");
+                    + ", " + players.Count + " video(s)" + (manualPause || anyPaused ? " (paused)" : "") + ", running " + Math.Round((DateTime.Now - me.StartTime).TotalMinutes) + " min"
+                    + string.Concat(sharedVideos.Select(v => "; shared video: " + v.Stats())));
             }
             catch (Exception ex) { LiteLog.Write("Resource check failed: " + ex.Message); }
         }
