@@ -35,9 +35,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("LiteWall")]
 [assembly: System.Reflection.AssemblyProduct("LiteWall")]
-[assembly: System.Reflection.AssemblyVersion("1.6.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.6.1.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.6.1")]
+[assembly: System.Reflection.AssemblyVersion("1.6.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.6.2.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.6.2")]
 
 namespace LiteWall
 {
@@ -769,6 +769,8 @@ namespace LiteWall
         bool wantPause;
         bool ready;
         bool loggedLoop;
+        DateTime openedAt = DateTime.Now;
+        long fileBytes;
         public volatile bool Faulted;
 
         readonly string url;
@@ -813,7 +815,13 @@ namespace LiteWall
             {
                 if (type == Mf.EVENT_MEDIAITEM_SET)
                 {
-                    LiteLog.Write("Video opened: " + Path.GetFileName(url));
+                    openedAt = DateTime.Now;
+                    string size = "";
+                    try { Mf.SIZE v, ar; if (player.GetNativeVideoSize(out v, out ar) == 0) size = v.cx + "x" + v.cy + ", "; } catch { }
+                    long bytes = 0;
+                    try { bytes = new FileInfo(url).Length; } catch { }
+                    fileBytes = bytes;
+                    LiteLog.Write("Video opened: " + Path.GetFileName(url) + " (" + size + (bytes / 1048576) + " MB)");
                     player.SetMute(mute);
                     player.SetVolume(vol);
                     ApplyScale();
@@ -824,7 +832,13 @@ namespace LiteWall
                 }
                 else // PLAYBACK_ENDED -> loop
                 {
-                    if (!loggedLoop) { loggedLoop = true; LiteLog.Write("Video reached its end, looping."); }
+                    if (!loggedLoop)
+                    {
+                        loggedLoop = true;
+                        double secs = (DateTime.Now - openedAt).TotalSeconds;
+                        string rate = secs > 1 && fileBytes > 0 ? ", about " + Math.Round(fileBytes * 8 / secs / 1e6) + " Mbit/s" : "";
+                        LiteLog.Write("Video reached its end after about " + Math.Round(secs) + " s" + rate + "; looping.");
+                    }
                     player.Play();
                     if (Math.Abs(rate - 1f) > 0.001f) player.SetRate(rate);
                     if (wantPause) player.Pause();
@@ -2675,6 +2689,9 @@ namespace LiteWall
         public Widgets Widgets;
         public Updater Updates;
         public StartupStills Stills;
+        System.Windows.Forms.Timer resourceTimer;
+        ulong lastReadBytes;
+        DateTime lastReadAt = DateTime.MinValue;
         readonly Control invoker;          // lets background work hop back onto the UI thread
         Action balloonAction;
 
@@ -2728,6 +2745,11 @@ namespace LiteWall
 
             Updates = new Updater(this);
             Updates.Start();
+
+            LiteLog.Write("Monitors: " + string.Join(", ", Screen.AllScreens.Select(sc => sc.Bounds.Width + "x" + sc.Bounds.Height + (sc.Primary ? " (main)" : ""))));
+            resourceTimer = new System.Windows.Forms.Timer { Interval = 60 * 1000 };
+            resourceTimer.Tick += delegate { resourceTimer.Interval = 5 * 60 * 1000; LogResources(); };
+            resourceTimer.Start();
 
             // A little after start: if "Start with Windows" is on, (re)point it at this copy and move it from
             // the slow Run key to the faster sign-in task where Windows allows that.
@@ -2917,6 +2939,30 @@ namespace LiteWall
 
         public bool IsPaused { get { return manualPause; } }
 
+        // One line in the log: memory and disk use, so we can see where resources go (and whether they grow).
+        void LogResources()
+        {
+            try
+            {
+                var me = Process.GetCurrentProcess();
+                me.Refresh();
+                string disk = "";
+                ulong read;
+                if (Native.ReadBytes(out read))
+                {
+                    var now = DateTime.Now;
+                    if (lastReadAt != DateTime.MinValue && read >= lastReadBytes)
+                        disk = ", reading " + ((read - lastReadBytes) / 1048576.0 / Math.Max(1, (now - lastReadAt).TotalSeconds)).ToString("0.0") + " MB/s";
+                    lastReadBytes = read;
+                    lastReadAt = now;
+                }
+                bool anyPaused = players.Any(p => p.PausedState == true);
+                LiteLog.Write("Resources: " + (me.PrivateMemorySize64 / 1048576) + " MB private, " + (me.WorkingSet64 / 1048576) + " MB in RAM" + disk
+                    + ", " + players.Count + " video(s)" + (manualPause || anyPaused ? " (paused)" : "") + ", running " + Math.Round((DateTime.Now - me.StartTime).TotalMinutes) + " min");
+            }
+            catch (Exception ex) { LiteLog.Write("Resource check failed: " + ex.Message); }
+        }
+
         public void RefreshStills()
         {
             if (Stills == null) return;
@@ -3093,6 +3139,7 @@ namespace LiteWall
         {
             watchTimer.Stop();
             rebuildTimer.Stop();
+            if (resourceTimer != null) resourceTimer.Stop();
             SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
             SystemEvents.SessionSwitch -= OnSessionSwitch;
             if (Updates != null) Updates.Stop();
@@ -4487,6 +4534,18 @@ namespace LiteWall
             var li = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO)) };
             if (!GetLastInputInfo(ref li)) return 0;
             return unchecked((uint)Environment.TickCount - li.dwTime) / 1000.0;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct IO_COUNTERS_INFO { public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes; }
+        [DllImport("kernel32.dll")] static extern bool GetProcessIoCounters(IntPtr proc, out IO_COUNTERS_INFO counters);
+        public static bool ReadBytes(out ulong bytes)
+        {
+            IO_COUNTERS_INFO c;
+            bool ok = false;
+            try { ok = GetProcessIoCounters(GetCurrentProcess(), out c); bytes = ok ? c.ReadBytes : 0; }
+            catch { bytes = 0; }
+            return ok;
         }
 
         [DllImport("kernel32.dll")] static extern bool SetProcessWorkingSetSize(IntPtr proc, IntPtr min, IntPtr max);

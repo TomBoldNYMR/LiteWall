@@ -2,6 +2,10 @@
 
 Each release's notes on GitHub come from its section here.
 
+## 1.6.2
+
+- LiteWall's log now records how much memory and disk it's using every few minutes, plus each video's resolution and bitrate, to track down why it can use more resources than it should. Nothing leaves your PC; it's the same local log file as before.
+
 ## 1.6.1
 
 - **Starts much sooner after you sign in.** Windows deliberately holds back "start with Windows" apps until sign-in settles, which can take a minute or more. LiteWall now starts from a sign-in task instead, which runs straight away. (On PCs where that isn't allowed, it falls back to the old way.)
