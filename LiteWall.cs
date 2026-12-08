@@ -35,9 +35,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("LiteWall")]
 [assembly: System.Reflection.AssemblyProduct("LiteWall")]
-[assembly: System.Reflection.AssemblyVersion("1.11.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.11.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.11.0")]
+[assembly: System.Reflection.AssemblyVersion("1.12.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.12.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.12.0")]
 
 namespace LiteWall
 {
@@ -111,6 +111,7 @@ namespace LiteWall
         public string DesktopMode = "auto";    // auto | classic | modern  (modern = Win11 24H2+ layout)
         public bool SharedDecoder = true;      // decode each video once for all the screens showing it
         public bool NativePlayer = false;      // play the video with LiteWallPlayer.exe (C++) instead of inside LiteWall
+        public bool SpareOnDemand = false;     // C++ player: load the smooth-loop decoder only near the restart
         public bool ModernLayered = false;     // 24H2: layered host. Off by default - the video renderer and
                                                // layered windows don't mix well. Only try 1 if nothing shows.
         // Desktop widgets
@@ -189,6 +190,7 @@ namespace LiteWall
                         case "modernlayered": s.ModernLayered = v == "1"; break;
                         case "shareddecoder": s.SharedDecoder = v == "1"; break;
                         case "nativeplayer": s.NativePlayer = v == "1"; break;
+                        case "spareondemand": s.SpareOnDemand = v == "1"; break;
                         case "showclock": s.ShowClock = v == "1"; break;
                         case "clockstyle": s.ClockStyle = v.ToLowerInvariant(); break;
                         case "clockcorner": s.ClockCorner = v.ToLowerInvariant(); break;
@@ -232,6 +234,8 @@ namespace LiteWall
                 sb.AppendLine("SharedDecoder=" + (SharedDecoder ? "1" : "0"));
                 sb.AppendLine("# NativePlayer: 1 = play the video with the C++ player (LiteWallPlayer.exe), test");
                 sb.AppendLine("NativePlayer=" + (NativePlayer ? "1" : "0"));
+                sb.AppendLine("# SpareOnDemand: 1 = the C++ player loads its smooth-loop decoder only near the restart (less memory)");
+                sb.AppendLine("SpareOnDemand=" + (SpareOnDemand ? "1" : "0"));
                 sb.AppendLine("# DesktopMode: auto | classic | modern (try changing this if the video doesn't show)");
                 sb.AppendLine("DesktopMode=" + DesktopMode);
                 sb.AppendLine("# ModernLayered: only set to 1 if, in modern mode, nothing appears at all.");
@@ -4150,7 +4154,7 @@ namespace LiteWall
         // Runs every 1.5s: decides which monitors should be paused, and restarts a faulted one.
         void Watch()
         {
-            if (native != null) { WatchNative(); return; }
+            if (native != null) { WatchNative(); CheckLonger(); return; }
             if (players.Count == 0) return;
 
             if (players.Any(p => !p.Alive)) { ScheduleRebuild(2000); return; }
@@ -4168,6 +4172,7 @@ namespace LiteWall
                 }
             }
             CheckOptimise();
+            CheckLonger();
         }
 
         HashSet<string> CoveredScreens()
@@ -4227,6 +4232,134 @@ namespace LiteWall
         }
 
         public bool IsPaused { get { return manualPause; } }
+
+        // ---------- longer looping copies of short clips
+        // A short clip restarts often, and each restart needs the second decoder. LiteWall can join the clip end to end
+        // into a ~1 minute copy (no re-encoding, so the same quality); the copy is a separate video in the library.
+        readonly HashSet<string> askedLonger = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool probingLonger;
+        LongerCopyForm longerForm;
+        const double ShortClip = 20;   // seconds
+
+        // Asked once per clip, the first time it plays; "No" is remembered.
+        void CheckLonger()
+        {
+            if (probingLonger || longerForm != null || !NativePlayerInstalled || nativeTesting) return;
+            foreach (var w in Wanted())
+            {
+                string path = w.Item2;
+                if (askedLonger.Contains(path)) continue;
+                askedLonger.Add(path);
+                if (VideoSettingsStore.Get(path).Longer != null) continue;
+                if (ForegroundIsFullscreen()) { askedLonger.Remove(path); continue; }   // ask later, not over a game
+                OfferLonger(path, false);
+                return;
+            }
+        }
+
+        // fromMenu: the person chose it, so always ask (and explain if the clip isn't short).
+        public void OfferLonger(string path, bool fromMenu)
+        {
+            if (probingLonger || longerForm != null) { if (longerForm != null) longerForm.Activate(); return; }
+            probingLonger = true;
+            ProbeDuration(path, delegate(double secs)
+            {
+                probingLonger = false;
+                if (secs <= 0) { if (fromMenu) AskOnTop("LiteWall couldn't read how long this video is.", "LiteWall", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+                if (secs >= ShortClip)
+                {
+                    if (fromMenu) AskOnTop("\u201C" + DisplayName(path) + "\u201D is already " + Math.Round(secs) + " seconds long, so it doesn't need a longer copy.", "LiteWall", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+                int times = Math.Max(2, Math.Min(50, (int)Math.Ceiling(60 / secs)));
+                long size = 0;
+                try { size = new FileInfo(path).Length; } catch { }
+                string msg = "\u201C" + DisplayName(path) + "\u201D is a short clip (" + Math.Round(secs, 1) + " seconds), so it restarts every few seconds.\n\n"
+                    + "Make a longer copy that plays it " + times + " times in a row (about " + Math.Round(secs * times) + " seconds)? It's the same picture and quality, "
+                    + "restarts far less often, and uses less memory between restarts. It takes about " + Math.Max(1, size * times / 1048576) + " MB of disk space.\n\n"
+                    + "The copy is added to your library next to the original, which stays as it is.";
+                var answer = AskOnTop(msg, "Make a longer looping copy?", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                var v = VideoSettingsStore.Get(path);
+                if (answer == DialogResult.Yes) StartLonger(path, secs, times);
+                else
+                {
+                    v.Longer = false;
+                    VideoSettingsStore.Set(path, v);
+                    LiteLog.Write("Longer copy of " + Path.GetFileName(path) + " declined.");
+                }
+            });
+        }
+
+        // Runs "LiteWallPlayer.exe --probe" off the UI thread.
+        void ProbeDuration(string path, Action<double> done)
+        {
+            var t = new Thread(delegate()
+            {
+                double secs = 0;
+                try
+                {
+                    var psi = new ProcessStartInfo(NativePath, "--probe \"" + path + "\"") { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true };
+                    using (var p = Process.Start(psi))
+                    {
+                        string line;
+                        while ((line = p.StandardOutput.ReadLine()) != null)
+                        {
+                            var f = line.Split(' ');
+                            if (f.Length >= 2 && f[0] == "duration")
+                                double.TryParse(f[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out secs);
+                        }
+                        p.WaitForExit(10000);
+                    }
+                }
+                catch (Exception ex) { LiteLog.Write("Couldn't read the length of " + Path.GetFileName(path) + ": " + ex.Message); }
+                RunOnUi(delegate { done(secs); });
+            }) { IsBackground = true };
+            t.Start();
+        }
+
+        void StartLonger(string path, double secs, int times)
+        {
+            string dir = Settings.LibraryFolder;
+            try { Directory.CreateDirectory(dir); } catch { }
+            string baseName = DisplayName(path) + " (" + Math.Round(secs * times) + " s loop)";
+            foreach (char c in Path.GetInvalidFileNameChars()) baseName = baseName.Replace(c, ' ');
+            string dest = Path.Combine(dir, baseName + ".mp4");
+            for (int i = 2; File.Exists(dest); i++) dest = Path.Combine(dir, baseName + " " + i + ".mp4");
+            LiteLog.Write("Making a longer copy of " + Path.GetFileName(path) + " (" + times + " times) as " + dest);
+            longerForm = new LongerCopyForm(this, path, dest, times);
+            longerForm.FormClosed += delegate { longerForm = null; };
+            longerForm.Show();
+        }
+
+        // Called by LongerCopyForm when the copy is finished.
+        public void LongerDone(string original, string copy)
+        {
+            var v = VideoSettingsStore.Get(original);
+            v.Longer = true;
+            VideoSettingsStore.Set(original, v);
+            // The copy keeps the original's settings, with its own name.
+            var c = v.Copy();
+            c.Longer = null;
+            c.Optimise = null;
+            c.Name = Path.GetFileNameWithoutExtension(copy);
+            VideoSettingsStore.Set(copy, c);
+            AddToLibrary(copy);
+            if (library != null && !library.IsDisposed) library.RefreshTiles();
+            long size = 0;
+            try { size = new FileInfo(copy).Length; } catch { }
+            LiteLog.Write("Longer copy ready: " + copy + " (" + (size / 1048576) + " MB).");
+        }
+
+        // "Use it now": every screen showing the original switches to the copy.
+        public void UseLonger(string original, string copy)
+        {
+            bool any = false;
+            foreach (var k in S.Video.Keys.ToList())
+                if (string.Equals(S.Video[k], original, StringComparison.OrdinalIgnoreCase)) { S.Video[k] = copy; any = true; }
+            if (!any) S.Video["*"] = copy;
+            S.Save();
+            Rebuild();
+        }
 
         // ---------- optimised copies
         readonly Dictionary<string, Size> videoSizes = new Dictionary<string, Size>(StringComparer.OrdinalIgnoreCase);
@@ -4538,7 +4671,14 @@ namespace LiteWall
             m.Items.Add(new ToolStripMenuItem("Start with Windows", null, delegate { StartWithWindows = !StartWithWindows; }) { Checked = StartWithWindows });
             m.Items.Add(new ToolStripMenuItem("Reattach to desktop", null, delegate { attachRetries = 0; Rebuild(); }));
             if (NativePlayerInstalled)
+            {
                 m.Items.Add(new ToolStripMenuItem("Find the best way to show the video\u2026", null, delegate { StartOutputTest(); }));
+                m.Items.Add(new ToolStripMenuItem("Make a longer looping copy of this wallpaper\u2026", null, delegate
+                {
+                    var w = Wanted();
+                    if (w.Count > 0) OfferLonger(w[0].Item2, true);
+                }));
+            }
             m.Items.Add(new ToolStripMenuItem(Updates != null && Updates.HasPending ? "Install update now" : "Check for updates", null,
                 delegate { if (Updates.HasPending) Updates.Install(); else Updates.Check(true); }));
             m.Items.Add(new ToolStripMenuItem("LiteWall " + Updater.VersionText) { Enabled = false });
@@ -5081,11 +5221,12 @@ namespace LiteWall
         public double Speed = 1.0;       // 0.25 - 2.0
         public bool? Sound;              // null = use the default
         public bool? Optimise;           // play a lighter copy sized to the screens (null = not asked yet)
+        public bool? Longer;             // short clip: made a longer looping copy (true), said no (false), not asked (null)
         public int Volume = 40;          // used when Sound is on
 
         public bool IsDefault
         {
-            get { return string.IsNullOrEmpty(Name) && Scale == null && Anchor == "center" && Math.Abs(Speed - 1.0) < 0.001 && Sound == null && Optimise == null; }
+            get { return string.IsNullOrEmpty(Name) && Scale == null && Anchor == "center" && Math.Abs(Speed - 1.0) < 0.001 && Sound == null && Optimise == null && Longer == null; }
         }
 
         public VideoSettings Copy() { return (VideoSettings)MemberwiseClone(); }
@@ -5120,6 +5261,7 @@ namespace LiteWall
                         v.Speed = Math.Max(0.25, Math.Min(2.0, sp));
                     if (int.TryParse(f[6], out vol)) v.Volume = Math.Max(0, Math.Min(100, vol));
                     if (f.Length >= 8) v.Optimise = f[7] == "1" ? true : f[7] == "0" ? (bool?)false : null;
+                    if (f.Length >= 9) v.Longer = f[8] == "1" ? true : f[8] == "0" ? (bool?)false : null;
                     map[f[0]] = v;
                 }
             }
@@ -5158,7 +5300,8 @@ namespace LiteWall
                     kv.Value.Speed.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture),
                     kv.Value.Sound == null ? "" : kv.Value.Sound.Value ? "1" : "0",
                     kv.Value.Volume.ToString(),
-                    kv.Value.Optimise == null ? "" : kv.Value.Optimise.Value ? "1" : "0"
+                    kv.Value.Optimise == null ? "" : kv.Value.Optimise.Value ? "1" : "0",
+                    kv.Value.Longer == null ? "" : kv.Value.Longer.Value ? "1" : "0"
                 })).ToArray();
                 File.WriteAllLines(FilePath, lines, Encoding.UTF8);
             }
@@ -5323,6 +5466,128 @@ namespace LiteWall
     }
 
     // ------------------------------------------------------------------ Options window (everything that isn't per video)
+    // ------------------------------------------------------------------ progress window for a longer looping copy
+    class LongerCopyForm : Form
+    {
+        readonly TrayApp app;
+        readonly string source, dest;
+        readonly Label title, status;
+        readonly Panel bar;
+        readonly DarkButton primary, secondary;
+        Process proc;
+        int percent;
+        bool finished, failed;
+
+        public LongerCopyForm(TrayApp app, string source, string dest, int times)
+        {
+            this.app = app; this.source = source; this.dest = dest;
+            Text = "LiteWall - longer looping copy";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false; MinimizeBox = true; ShowIcon = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            TopMost = true;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96f, 96f);
+            Font = new Font("Segoe UI", 9.75f);
+            Dark.StyleWindow(this);
+            BackColor = Dark.Bg;
+            ClientSize = new Size(440, 168);
+
+            title = new Label { Text = "Making a longer copy of \u201C" + app.DisplayName(source) + "\u201D (" + times + " times in a row)", ForeColor = Dark.Ink,
+                Location = new Point(20, 18), Size = new Size(400, 40), Font = new Font("Segoe UI Semibold", 10f) };
+            bar = new Panel { Location = new Point(20, 66), Size = new Size(400, 14), BackColor = Dark.Button };
+            bar.Paint += delegate(object s, PaintEventArgs e)
+            {
+                int w = (int)Math.Round(bar.Width * Math.Max(0, Math.Min(100, percent)) / 100.0);
+                using (var b = new SolidBrush(failed ? Color.FromArgb(220, 90, 90) : Dark.Accent)) e.Graphics.FillRectangle(b, 0, 0, w, bar.Height);
+            };
+            status = new Label { Text = "Starting\u2026", ForeColor = Dark.Dim, Location = new Point(20, 88), Size = new Size(400, 22) };
+            primary = new DarkButton("Cancel") { Location = new Point(320, 120), Size = new Size(100, 30) };
+            secondary = new DarkButton("Close") { Location = new Point(210, 120), Size = new Size(100, 30), Visible = false };
+            primary.Click += delegate { OnPrimary(); };
+            secondary.Click += delegate { Close(); };
+            Controls.AddRange(new Control[] { title, bar, status, primary, secondary });
+
+            Start(times);
+        }
+
+        void Start(int times)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(TrayApp.NativePath, "--repeat \"" + source + "\" \"" + dest + "\" " + times)
+                    { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true };
+                proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+                string error = null;
+                proc.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
+                {
+                    if (e.Data == null) return;
+                    string line = e.Data.Trim();
+                    if (line.StartsWith("progress "))
+                    {
+                        int pct;
+                        if (int.TryParse(line.Substring(9), out pct)) Ui(delegate { percent = pct; status.Text = pct + "%"; bar.Invalidate(); });
+                    }
+                    else if (line.StartsWith("error ")) error = line.Substring(6);
+                };
+                proc.Exited += delegate
+                {
+                    int code = -1;
+                    try { proc.WaitForExit(); code = proc.ExitCode; } catch { }
+                    Ui(delegate { Done(code == 0 && File.Exists(dest), error); });
+                };
+                proc.Start();
+                proc.BeginOutputReadLine();
+            }
+            catch (Exception ex) { Done(false, ex.Message); }
+        }
+
+        void Ui(Action a) { try { if (IsHandleCreated && !IsDisposed) BeginInvoke(a); } catch { } }
+
+        void Done(bool ok, string error)
+        {
+            if (finished) return;
+            finished = true;
+            if (ok)
+            {
+                percent = 100;
+                app.LongerDone(source, dest);
+                status.Text = "Done. \u201C" + Path.GetFileNameWithoutExtension(dest) + "\u201D is in your library.";
+                status.ForeColor = Dark.Ink;
+                primary.Text = "Use it now";
+                secondary.Visible = true;
+            }
+            else
+            {
+                failed = true;
+                LiteLog.Write("Longer copy failed: " + (error ?? "unknown error"));
+                status.Text = "Couldn't make the copy: " + (error ?? "unknown error");
+                status.ForeColor = Color.FromArgb(240, 150, 150);
+                primary.Text = "Close";
+            }
+            bar.Invalidate();
+        }
+
+        void OnPrimary()
+        {
+            if (!finished) { Close(); return; }   // Cancel
+            if (!failed) app.UseLonger(source, dest);
+            Close();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!finished && proc != null)
+            {
+                // Cancelled: stop and tidy up the half-made file.
+                try { if (!proc.HasExited) proc.Kill(); proc.WaitForExit(3000); } catch { }
+                try { File.Delete(dest + ".part.mp4"); } catch { }
+                LiteLog.Write("Longer copy cancelled.");
+            }
+            base.OnFormClosing(e);
+        }
+    }
+
     class OptionsForm : Form
     {
         readonly TrayApp app;
@@ -5384,7 +5649,10 @@ namespace LiteWall
             });
             Check("Decode each video once for all screens (lighter)", app.S.SharedDecoder, v => { app.S.SharedDecoder = v; app.S.Save(); app.Rebuild(); });
             if (TrayApp.NativePlayerInstalled)
+            {
                 Check("Use the new C++ video player (test, lightest)", app.S.NativePlayer, v => { app.S.NativePlayer = v; app.S.Save(); app.NativeSwitched(); });
+                Check("Smooth looping: only load the second decoder near the restart (less memory)", app.S.SpareOnDemand, v => { app.S.SpareOnDemand = v; app.S.Save(); app.Rebuild(); });
+            }
             Check("Check for updates automatically", app.S.AutoUpdate, v => { app.S.AutoUpdate = v; app.S.Save(); });
             Info("LiteWall " + Updater.VersionText + (app.Updates != null && app.Updates.Configured ? "  \u00B7  updates from " + app.Updates.Repo : ""));
             ButtonRow(new DarkButton("Check for updates"), delegate { app.Updates.Check(true); }, null, null);
@@ -5596,6 +5864,8 @@ namespace LiteWall
                     else if (app.CanOptimise(t.Path))
                         m.Items.Add(Dark.Item("Optimise for my screens", delegate { app.OptimiseNow(t.Path); }));
                 }
+                if (TrayApp.NativePlayerInstalled)
+                    m.Items.Add(Dark.Item("Make a longer looping copy\u2026", delegate { app.OfferLonger(t.Path, true); }));
                 m.Items.Add(Dark.Item("Edit settings\u2026", delegate { EditSettings(t); }));
                 m.Items.Add(Dark.Item("Show in folder", delegate
                 {

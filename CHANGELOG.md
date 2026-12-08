@@ -2,6 +2,12 @@
 
 Each release's notes on GitHub come from its section here.
 
+## 1.12.0
+- Short clips: the first time a clip under 20 seconds plays, LiteWall offers to make a longer copy that plays it several times in a row (about a minute). The video and sound are copied as they are, so the quality is identical; a progress bar shows how far along it is. The copy appears in your library next to the original, so you can switch between them. Say No and LiteWall won't ask about that clip again.
+- You can make a longer copy any time: right-click a video in the library, or use the tray menu, and choose "Make a longer looping copy...".
+- New option for the C++ player: "Smooth looping: only load the second decoder near the restart (less memory)". It saves about 90 MB most of the time and still loops without a stutter.
+- With sound off, the C++ player no longer prepares sound at all.
+
 ## 1.11.0
 - C++ player: fixed it giving up straight away (it tried to draw before the first frame was ready).
 - C++ player: can now draw the video the same way Windows' own video renderer does (Direct3D 9), for desktops where the newer ways show a still picture.
