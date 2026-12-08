@@ -1859,6 +1859,9 @@ static int Repeat(const wstring& src, const wstring& dst, int times)
                     if (ts + dur > end) end = ts + dur;
                     counts[stream]++;
                     sample->SetSampleTime(ts + offset);
+                    // Videos with B-frames also carry a decode time; it has to move along with the presentation time.
+                    UINT64 dts = 0;
+                    if (SUCCEEDED(sample->GetUINT64(MFSampleExtension_DecodeTimestamp, &dts))) sample->SetUINT64(MFSampleExtension_DecodeTimestamp, dts + offset);
                     sample->SetUINT32(MFSampleExtension_Discontinuity, FALSE);
                     hr = w->WriteSample(it->second, sample);
                     if (FAILED(hr)) { sample->Release(); Check(hr, L"write the video"); }
