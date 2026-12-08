@@ -2,6 +2,10 @@
 
 Each release's notes on GitHub come from its section here.
 
+## 1.9.0
+- Smooth looping: the video no longer stutters when it starts again. A second decoder waits at the start of the video and takes over on the exact frame the first one finishes, while the first rewinds out of sight. (This needs "Decode each video once for all screens", which is on by default.)
+- The log records how many loops were seamless and the longest pause between frames.
+
 ## 1.8.1
 - Fixes the wallpaper showing a still picture instead of playing on some Windows 11 desktops (those where LiteWall uses a "layered" window). The shared decoder now draws into those windows in a way they update properly.
 - Screens of the same size now share one scaled picture, so the video is scaled once instead of once per screen.

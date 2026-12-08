@@ -35,9 +35,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("LiteWall")]
 [assembly: System.Reflection.AssemblyProduct("LiteWall")]
-[assembly: System.Reflection.AssemblyVersion("1.8.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.8.1.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.8.1")]
+[assembly: System.Reflection.AssemblyVersion("1.9.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.9.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.9.0")]
 
 namespace LiteWall
 {
@@ -837,7 +837,25 @@ namespace LiteWall
         readonly Action<Size> reportSize;
         volatile string scale;
         IntPtr device, context, factory, manager, engine, notifyPtr;
-        D3.EngineNotify notify;
+        // Seamless looping: a second engine waits at the start of the video. Just before the playing one reaches
+        // the end, the spare starts, and its first frame follows the last frame of the other. The old engine then
+        // rewinds while nobody is watching it, ready for the next loop. (One engine looping on its own has to
+        // stop and seek, which shows as a stutter.)
+        IntPtr spare, spareNotifyPtr;
+        D3.EngineNotify notify, spareNotify;
+        volatile bool handoff;
+        DateTime handoffSince;
+        bool mute;
+        double volume, rate = 1;
+        public volatile int Seamless, Stalls;
+        public volatile int LongestGapMs, LastCutMs;
+        static readonly double lead = ReadLead();
+        static double ReadLead()
+        {
+            double v;
+            return double.TryParse(Environment.GetEnvironmentVariable("LITEWALL_LEAD"), System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out v) ? v : 0.03;
+        }
         bool mfStarted;
         Thread thread;
         readonly AutoResetEvent wake = new AutoResetEvent(false);
@@ -848,7 +866,7 @@ namespace LiteWall
 
         public string Stats()
         {
-            return Frames + " frames; presents ok " + PresentOk + ", occluded " + PresentOccluded + ", other " + PresentOther
+            return Frames + " frames, " + Seamless + " seamless loops, " + Stalls + " stalls (longest gap " + LongestGapMs + " ms, end cut " + LastCutMs + " ms); presents ok " + PresentOk + ", occluded " + PresentOccluded + ", other " + PresentOther
                 + (PresentOther > 0 ? " (last 0x" + LastPresentHr.ToString("X8") + ")" : "");
         }
         DateTime openedAt;
@@ -860,7 +878,7 @@ namespace LiteWall
         D3.Tick tick;
         D3.Transfer transfer;
         D3.UintUint present;
-        D3.DblRet currentTime;
+        D3.DblRet currentTime, duration;
         D3.ClearRtv clearRtv;
 
         public SharedVideo(string url, PlaybackOptions o)
@@ -881,13 +899,53 @@ namespace LiteWall
 
                 notify = new D3.EngineNotify(OnEvent);
                 notifyPtr = Marshal.GetComInterfaceForObject(notify, typeof(D3.IMFMediaEngineNotify));
+                engine = MakeEngine(notifyPtr);
+                if (Environment.GetEnvironmentVariable("LITEWALL_SINGLE") != "1")
+                {
+                    try
+                    {
+                        spareNotify = new D3.EngineNotify(OnSpareEvent);
+                        spareNotifyPtr = Marshal.GetComInterfaceForObject(spareNotify, typeof(D3.IMFMediaEngineNotify));
+                        spare = MakeEngine(spareNotifyPtr);
+                    }
+                    catch (Exception ex) { spare = IntPtr.Zero; LiteLog.Write("Seamless looping unavailable: " + ex.Message); }
+                }
 
+                tick = D3.Fn<D3.Tick>(engine, 44);
+                transfer = D3.Fn<D3.Transfer>(engine, 43);
+                currentTime = D3.Fn<D3.DblRet>(engine, 16);
+                duration = D3.Fn<D3.DblRet>(engine, 19);
+                clearRtv = D3.Fn<D3.ClearRtv>(context, 50);
+
+                mute = o.Mute;
+                volume = Math.Max(0, Math.Min(100, o.Volume)) / 100.0;
+                rate = o.Rate <= 0 ? 1 : o.Rate;
+                Setup(engine, spare == IntPtr.Zero, mute);
+                if (spare != IntPtr.Zero) Setup(spare, false, true);
+            }
+            catch { Release(); throw; }
+        }
+
+        void Setup(IntPtr e, bool loop, bool muted)
+        {
+            D3.Fn<D3.IntArg>(e, 31)(e, loop ? 1 : 0);                  // SetLoop
+            D3.Fn<D3.IntArg>(e, 10)(e, 4);                             // SetPreload(automatic)
+            D3.Fn<D3.IntArg>(e, 35)(e, muted ? 1 : 0);                 // SetMuted
+            D3.Fn<D3.DblArg>(e, 37)(e, volume);
+            D3.Fn<D3.DblArg>(e, 22)(e, rate);                          // SetDefaultPlaybackRate
+            D3.Fn<D3.DblArg>(e, 24)(e, rate);                          // SetPlaybackRate
+        }
+
+        IntPtr MakeEngine(IntPtr callback)
+        {
+            IntPtr e = IntPtr.Zero;
+            {
                 IntPtr attrs;
                 D3.Check(D3.MFCreateAttributes(out attrs, 3), "MFCreateAttributes");
                 try
                 {
                     var key = D3.MF_MEDIA_ENGINE_CALLBACK;
-                    D3.Check(D3.Fn<D3.SetUnknown>(attrs, 27)(attrs, ref key, notifyPtr), "set callback");
+                    D3.Check(D3.Fn<D3.SetUnknown>(attrs, 27)(attrs, ref key, callback), "set callback");
                     key = D3.MF_MEDIA_ENGINE_DXGI_MANAGER;
                     D3.Check(D3.Fn<D3.SetUnknown>(attrs, 27)(attrs, ref key, manager), "set DXGI manager");
                     key = D3.MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT;
@@ -897,24 +955,12 @@ namespace LiteWall
                     var iid = D3.IID_IMFMediaEngineClassFactory;
                     IntPtr cf;
                     D3.Check(D3.CoCreateInstance(ref clsid, IntPtr.Zero, 1, ref iid, out cf), "Media Engine factory");
-                    try { D3.Check(D3.Fn<D3.CreateEngine>(cf, 3)(cf, 0, attrs, out engine), "create Media Engine"); }
+                    try { D3.Check(D3.Fn<D3.CreateEngine>(cf, 3)(cf, 0, attrs, out e), "create Media Engine"); }
                     finally { Marshal.Release(cf); }
                 }
                 finally { Marshal.Release(attrs); }
-
-                tick = D3.Fn<D3.Tick>(engine, 44);
-                transfer = D3.Fn<D3.Transfer>(engine, 43);
-                currentTime = D3.Fn<D3.DblRet>(engine, 16);
-                clearRtv = D3.Fn<D3.ClearRtv>(context, 50);
-
-                D3.Fn<D3.IntArg>(engine, 31)(engine, 1);                      // SetLoop
-                D3.Fn<D3.IntArg>(engine, 35)(engine, o.Mute ? 1 : 0);         // SetMuted
-                D3.Fn<D3.DblArg>(engine, 37)(engine, Math.Max(0, Math.Min(100, o.Volume)) / 100.0);
-                double r = o.Rate <= 0 ? 1 : o.Rate;
-                D3.Fn<D3.DblArg>(engine, 22)(engine, r);                      // SetDefaultPlaybackRate
-                D3.Fn<D3.DblArg>(engine, 24)(engine, r);                      // SetPlaybackRate
             }
-            catch { Release(); throw; }
+            return e;
         }
 
         void CreateDevice()
@@ -1011,7 +1057,11 @@ namespace LiteWall
             try { fileBytes = new FileInfo(url).Length; } catch { }
             openedAt = DateTime.Now;
             IntPtr b = Marshal.StringToBSTR(url);
-            try { D3.Check(D3.Fn<D3.PtrArg>(engine, 6)(engine, b), "SetSource"); }
+            try
+            {
+                D3.Check(D3.Fn<D3.PtrArg>(engine, 6)(engine, b), "SetSource");
+                if (spare != IntPtr.Zero && D3.Fn<D3.PtrArg>(spare, 6)(spare, b) < 0) DropSpare("it couldn't open the video");
+            }
             finally { Marshal.FreeBSTR(b); }
             thread = new Thread(Loop) { IsBackground = true, Name = "LiteWall video", Priority = ThreadPriority.AboveNormal };
             thread.Start();
@@ -1031,8 +1081,19 @@ namespace LiteWall
             {
                 if (stop || engine == IntPtr.Zero || !started) return;
                 bool all = targets.Count == 0 || targets.All(t => t.Paused);
-                if (all && !enginePaused) { enginePaused = true; D3.Fn<D3.NoArg>(engine, 33)(engine); }
-                else if (!all && enginePaused) { enginePaused = false; D3.Fn<D3.NoArg>(engine, 32)(engine); wake.Set(); }
+                if (all && !enginePaused)
+                {
+                    enginePaused = true;
+                    D3.Fn<D3.NoArg>(engine, 33)(engine);
+                    if (handoff) D3.Fn<D3.NoArg>(spare, 33)(spare);
+                }
+                else if (!all && enginePaused)
+                {
+                    enginePaused = false;
+                    D3.Fn<D3.NoArg>(engine, 32)(engine);
+                    if (handoff) D3.Fn<D3.NoArg>(spare, 32)(spare);
+                    wake.Set();
+                }
             }
         }
 
@@ -1043,8 +1104,11 @@ namespace LiteWall
             lock (gate)
             {
                 if (stop || engine == IntPtr.Zero) return;
-                D3.Fn<D3.IntArg>(engine, 35)(engine, on ? 0 : 1);
-                D3.Fn<D3.DblArg>(engine, 37)(engine, Math.Max(0, Math.Min(100, volume)) / 100.0);
+                mute = !on;
+                this.volume = Math.Max(0, Math.Min(100, volume)) / 100.0;
+                D3.Fn<D3.IntArg>(engine, 35)(engine, mute ? 1 : 0);
+                D3.Fn<D3.DblArg>(engine, 37)(engine, this.volume);
+                if (spare != IntPtr.Zero) D3.Fn<D3.DblArg>(spare, 37)(spare, this.volume);
             }
         }
 
@@ -1053,7 +1117,9 @@ namespace LiteWall
             lock (gate)
             {
                 if (stop || engine == IntPtr.Zero) return;
-                D3.Fn<D3.DblArg>(engine, 37)(engine, Math.Max(0, Math.Min(100, volume)) / 100.0);
+                this.volume = Math.Max(0, Math.Min(100, volume)) / 100.0;
+                D3.Fn<D3.DblArg>(engine, 37)(engine, this.volume);
+                if (spare != IntPtr.Zero) D3.Fn<D3.DblArg>(spare, 37)(spare, this.volume);
             }
         }
 
@@ -1086,6 +1152,29 @@ namespace LiteWall
             else if (ev == 1014) Fault("a video rendering error, 0x" + p2.ToString("X8"));
         }
 
+        void OnSpareEvent(uint ev, IntPtr p1, uint p2)
+        {
+            if (stop) return;
+            if (ev == 5 || ev == 1014) spareFailed = true;
+        }
+        volatile bool spareFailed;
+
+        // Called with `gate` held or before the render thread runs.
+        void DropSpare(string why)
+        {
+            if (spare == IntPtr.Zero) return;
+            LiteLog.Write("Seamless looping turned off: " + why + ".");
+            try { D3.Fn<D3.NoArg>(spare, 42)(spare); } catch { }
+            Marshal.Release(spare);
+            spare = IntPtr.Zero;
+            handoff = false;
+            if (engine != IntPtr.Zero)
+            {
+                D3.Fn<D3.IntArg>(engine, 31)(engine, 1);   // let the engine loop by itself
+                if (D3.Fn<D3.NoArg>(engine, 27)(engine) != 0) { D3.Fn<D3.DblArg>(engine, 17)(engine, 0); if (!enginePaused) D3.Fn<D3.NoArg>(engine, 32)(engine); }
+            }
+        }
+
         void Fault(string why)
         {
             if (Faulted) return;
@@ -1110,7 +1199,45 @@ namespace LiteWall
                     if (enginePaused) { wake.WaitOne(500); continue; }
                     Loops++;
                     long pts;
-                    if (tick(engine, out pts) != 0) { Thread.Sleep(1); continue; }   // no new frame yet
+                    if (spareFailed) { spareFailed = false; lock (gate) DropSpare("the second decoder reported an error"); }
+                    if (spare != IntPtr.Zero && !handoff)
+                    {
+                        // Start the spare a few frames before the end, so its first frame is ready in time.
+                        double d = duration(engine), now0 = currentTime(engine);
+                        if (d > 0.5 && !double.IsNaN(d) && !double.IsInfinity(d) && now0 >= d - lead * rate)
+                            lock (gate)
+                                if (!stop && !enginePaused && spare != IntPtr.Zero)
+                                {
+                                    D3.Fn<D3.NoArg>(spare, 32)(spare);
+                                    handoff = true;
+                                    handoffSince = DateTime.Now;
+                                }
+                    }
+                    bool fresh;
+                    if (handoff && tick(spare, out pts) == 0)
+                    {
+                        // The spare has its first frame: it takes over, and the old engine rewinds out of sight.
+                        lock (gate)
+                        {
+                            var old = engine;
+                            LastCutMs = (int)Math.Round((duration(old) - currentTime(old)) * 1000);
+                            engine = spare; spare = old; handoff = false;
+                            D3.Fn<D3.IntArg>(engine, 35)(engine, mute ? 1 : 0);
+                            D3.Fn<D3.IntArg>(spare, 35)(spare, 1);
+                            D3.Fn<D3.NoArg>(spare, 33)(spare);
+                            D3.Fn<D3.DblArg>(spare, 17)(spare, 0);
+                        }
+                        Seamless++;
+                        LoggedLoop();
+                        fresh = true;
+                    }
+                    else
+                    {
+                        fresh = tick(engine, out pts) == 0;
+                        if (handoff && (DateTime.Now - handoffSince).TotalSeconds > 2)
+                            lock (gate) DropSpare("the second decoder didn't start in time");
+                    }
+                    if (!fresh) { Thread.Sleep(1); continue; }   // no new frame yet
 
                     Target[] list;
                     lock (gate) list = targets.ToArray();
@@ -1136,21 +1263,37 @@ namespace LiteWall
                         t.Drawn = true;
                     }
                     Frames++;
+                    var nowT = DateTime.Now;
+                    if (Frames > 30)
+                    {
+                        int gap = (int)(nowT - lastFrameAt).TotalMilliseconds;
+                        if (gap > LongestGapMs) LongestGapMs = gap;
+                        if (gap > 150) Stalls++;
+                    }
+                    lastFrameAt = nowT;
                     Thread.Sleep(1);
 
-                    double now = currentTime(engine);
-                    if (!loggedLoop && now + 0.5 < lastTime)
+                    if (spare == IntPtr.Zero)
                     {
-                        loggedLoop = true;
-                        double secs = (DateTime.Now - openedAt).TotalSeconds;
-                        string bitrate = secs > 1 && fileBytes > 0 ? ", about " + Math.Round(fileBytes * 8 / secs / 1e6) + " Mbit/s" : "";
-                        LiteLog.Write("Video reached its end after about " + Math.Round(secs) + " s" + bitrate + "; looping.");
+                        double now = currentTime(engine);
+                        if (now + 0.5 < lastTime) LoggedLoop();
+                        lastTime = now;
                     }
-                    lastTime = now;
                 }
             }
             catch (Exception ex) { Fault(ex.Message); LiteLog.Crash("video thread", ex); }
             finally { D3.timeEndPeriod(1); Release(); }
+        }
+
+        DateTime lastFrameAt;
+
+        void LoggedLoop()
+        {
+            if (loggedLoop) return;
+            loggedLoop = true;
+            double secs = (DateTime.Now - openedAt).TotalSeconds;
+            string bitrate = secs > 1 && fileBytes > 0 ? ", about " + Math.Round(fileBytes * 8 / secs / 1e6) + " Mbit/s" : "";
+            LiteLog.Write("Video reached its end after about " + Math.Round(secs) + " s" + bitrate + "; looping" + (spare != IntPtr.Zero || Seamless > 0 ? " seamlessly." : "."));
         }
 
         // Source and destination rectangles for one screen. Returns true when there are black bars to paint.
@@ -1228,6 +1371,13 @@ namespace LiteWall
                     Marshal.Release(engine);
                     engine = IntPtr.Zero;
                 }
+                if (spare != IntPtr.Zero)
+                {
+                    try { D3.Fn<D3.NoArg>(spare, 42)(spare); } catch { }
+                    Marshal.Release(spare);
+                    spare = IntPtr.Zero;
+                }
+                if (spareNotifyPtr != IntPtr.Zero) { Marshal.Release(spareNotifyPtr); spareNotifyPtr = IntPtr.Zero; }
                 foreach (var t in targets)
                 {
                     if (t.Rtv != IntPtr.Zero) Marshal.Release(t.Rtv);
@@ -1277,10 +1427,10 @@ namespace LiteWall
                 while (DateTime.Now < until && !sv.Faulted) { Application.DoEvents(); Thread.Sleep(15); }
                 int f0 = sv.Frames, l0 = sv.Loops;
                 var cpu0 = Process.GetCurrentProcess().TotalProcessorTime;
-                until = DateTime.Now.AddSeconds(4);
+                until = DateTime.Now.AddSeconds(11);
                 while (DateTime.Now < until && !sv.Faulted) { Application.DoEvents(); Thread.Sleep(15); }
-                say("steady rate: " + (sv.Frames - f0) / 4.0 + " frames/s, " + (sv.Loops - l0) / 4.0 + " checks/s, CPU "
-                    + Math.Round((Process.GetCurrentProcess().TotalProcessorTime - cpu0).TotalMilliseconds / 4000.0 / Environment.ProcessorCount * 100, 1) + "% of the PC");
+                say("steady rate: " + (sv.Frames - f0) / 11.0 + " frames/s, " + (sv.Loops - l0) / 11.0 + " checks/s, CPU "
+                    + Math.Round((Process.GetCurrentProcess().TotalProcessorTime - cpu0).TotalMilliseconds / 11000.0 / Environment.ProcessorCount * 100, 1) + "% of the PC");
                 string[] first = forms.Select(f => Patch(f)).ToArray();
                 Thread.Sleep(400);
                 string[] second = forms.Select(f => Patch(f)).ToArray();
@@ -1289,6 +1439,7 @@ namespace LiteWall
                 string w0 = ScreenPixel(forms[0]), w1 = ScreenPixel(forms[1]);
                 foreach (var f in forms) sv.SetPaused(f, true);
                 Thread.Sleep(300);
+                say("stats: " + sv.Stats());
                 say("faulted: " + sv.Faulted + "; frames: " + sv.Frames + "; video " + sv.videoW + "x" + sv.videoH + " aspect " + sv.aspX + ":" + sv.aspY);
                 foreach (var mode in new[] { "stretch", "fit", "fill" }) say("pixels " + mode + ": " + sv.Probe(mode));
                 say("window pixels while playing: normal " + w0 + ", layered " + w1);
